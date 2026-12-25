@@ -1,423 +1,289 @@
 const http = require('http');
+const fs = require('fs');
+const path = require('path');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
-const GRID_W = 120;
-const GRID_H = 80;
+const LIMIT = 1000000;          // 座標の上限（実質無限）
+const MAX_PIXELS = 200000;      // メモリ保護のための総ドット数上限
+const MAX_SPRITE = 24;
+const MAX_DOTS_PER_SEC = 3000;  // 1接続あたりの描画量制限
 
-// 共有キャンバスのピクセル配列 (null または HEXカラー文字列)
-const canvasPixels = new Array(GRID_W * GRID_H).fill(null);
-
-// ゲーム状態
+const pixels = new Map();       // "x,y" -> color
+const players = new Map();      // ws -> player
 let nextId = 1;
-const nests = new Map();      // id -> nest
-const units = new Map();      // id -> unit
-const rankings = new Map();   // ownerName -> { owner, wins, kills, bossCount }
-const battleLogs = [];
 
-const ELEM_NAMES = {
-  fire: 'ほのお',
-  water: 'みず',
-  grass: 'くさ',
-  electric: 'でんき',
-  dark: 'やみ',
-  normal: 'ノーマル'
-};
+const isColor = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
+const isCoord = v => Number.isFinite(v) && Math.abs(v) <= LIMIT;
+const isCell = v => Number.isInteger(v) && Math.abs(v) <= LIMIT + 100000;
+const cleanName = n => (typeof n === 'string' && n.trim().slice(0, 12)) || 'プレイヤー';
 
-// 属性相性
-function getMultiplier(atk, def) {
-  if (atk === 'fire' && def === 'grass') return 1.6;
-  if (atk === 'grass' && def === 'water') return 1.6;
-  if (atk === 'water' && def === 'fire') return 1.6;
-  if (atk === 'electric' && def === 'water') return 1.6;
-  if (atk === 'dark' && def === 'normal') return 1.4;
-  if (atk === 'grass' && def === 'fire') return 0.7;
-  if (atk === 'water' && def === 'grass') return 0.7;
-  if (atk === 'fire' && def === 'water') return 0.7;
-  return 1.0;
+function cleanSprite(s) {
+  if (!s || !Number.isInteger(s.w) || !Number.isInteger(s.h)) return null;
+  if (s.w < 1 || s.h < 1 || s.w > MAX_SPRITE || s.h > MAX_SPRITE) return null;
+  if (!Array.isArray(s.data) || s.data.length !== s.w * s.h) return null;
+  if (!s.data.every(c => c === null || isColor(c))) return null;
+  return { w: s.w, h: s.h, data: s.data };
 }
 
-function hexToRgb(hex) {
-  const h = hex.replace('#', '');
+// --- 生態系 ---
+const species = new Map();    // id -> 種（巣を含む）
+const creatures = new Map();  // id -> 生き物
+const owners = new Map();     // 秘密キー -> 公開ID
+let food = [];
+const MAX_NESTS = 3, MAX_SPECIES = 60, MAX_CREATURES = 300;
+
+const news = text => broadcast({ type: 'news', text });
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const publicSpecies = s => ({ id: s.id, owner: s.owner, name: s.name, x: s.x, y: s.y, sprite: s.sprite });
+
+// 描いた形で能力が決まる：大きいほど丈夫で遅く、ギザギザほど強い
+function stats({ w, h, data }) {
+  let filled = 0, edge = 0;
+  const at = (x, y) => x >= 0 && y >= 0 && x < w && y < h && data[y * w + x];
+  data.forEach((c, i) => {
+    if (!c) return;
+    const x = i % w, y = Math.floor(i / w);
+    filled++;
+    if (!at(x - 1, y) || !at(x + 1, y) || !at(x, y - 1) || !at(x, y + 1)) edge++;
+  });
   return {
-    r: parseInt(h.substring(0, 2), 16),
-    g: parseInt(h.substring(2, 4), 16),
-    b: parseInt(h.substring(4, 6), 16)
+    hp: Math.round(50 + filled * 0.8),
+    atk: Math.round(5 + 10 * edge / Math.max(1, filled)),
+    speed: Math.max(5, 14 - filled * 0.04)
   };
 }
 
-function classifyColor(hex) {
-  const { r, g, b } = hexToRgb(hex);
-  const max = Math.max(r, g, b);
-  if (max < 75 || (r > 90 && b > 90 && g < 80)) return 'dark';
-  if (r > 180 && g > 170 && b < 110) return 'electric';
-  if (r > g + 35 && r > b + 35) return 'fire';
-  if (b > r + 25 && b > g + 10) return 'water';
-  if (g > r + 20 && g > b + 15) return 'grass';
-  return 'normal';
+function spawn(s) {
+  if (creatures.size >= MAX_CREATURES) return;
+  const id = nextId++;
+  creatures.set(id, { id, s, x: s.x, y: s.y, hp: s.st.hp, max: s.st.hp, level: 1, xp: 0, cool: 0, turn: 0, vx: 0, vy: 0 });
 }
 
-// ピクセル配列から属性とステータスを自動解析
-function analyzeSprite(pixels, w, h) {
-  const colorCounts = { fire: 0, water: 0, grass: 0, electric: 0, dark: 0, normal: 0 };
-  let filled = 0;
-  let edgeCount = 0;
+function createNest(p, m) {
+  const sprite = cleanSprite(m.sprite);
+  if (!sprite || !isCoord(m.x) || !isCoord(m.y) || !sprite.data.some(c => c)) return;
+  const mine = [...species.values()].filter(s => s.owner === p.owner).length;
+  if (mine >= MAX_NESTS || species.size >= MAX_SPECIES) return 'これ以上は巣を作れません（1人3種まで）。';
+  const st = stats(sprite);
+  const s = { id: nextId++, owner: p.owner, name: p.name, x: m.x, y: m.y, sprite, st,
+    nest: st.hp * 4, nestMax: st.hp * 4, level: 1, growth: 0, birth: 10, grain: 0 };
+  species.set(s.id, s);
+  spawn(s); spawn(s); spawn(s);
+  broadcast({ type: 'species', species: publicSpecies(s) });
+  news(`${p.name} の新しい種が生まれた！`);
+}
 
-  const isFilled = (x, y) => {
-    if (x < 0 || y < 0 || x >= w || y >= h) return false;
-    return !!pixels[y * w + x];
-  };
+function gainXp(c, n) {
+  c.xp += n;
+  if (c.level >= 5 || c.xp < c.level * 3) return;
+  c.xp = 0; c.level++;
+  c.max = Math.round(c.s.st.hp * (1 + (c.level - 1) * 0.35));
+  c.hp = c.max;
+}
 
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const c = pixels[y * w + x];
-      if (!c) continue;
-      filled++;
-      const elem = classifyColor(c);
-      colorCounts[elem]++;
+function tick(dt) {
+  const now = Date.now();
+  // 巣：エサを生み、仲間を増やす
+  for (const s of species.values()) {
+    if (s.nest <= 0) continue;
+    s.grain -= dt; s.birth -= dt;
+    if (s.grain <= 0 && food.length < 400) {
+      s.grain = 2.5;
+      const a = Math.random() * Math.PI * 2, r = 8 + Math.random() * 35;
+      food.push({ x: s.x + Math.cos(a) * r, y: s.y + Math.sin(a) * r });
+    }
+    if (s.birth <= 0) {
+      s.birth = 12;
+      let pop = 0;
+      for (const c of creatures.values()) if (c.s === s) pop++;
+      if (pop < 2 + s.level) spawn(s);
+    }
+  }
 
-      if (
-        !isFilled(x - 1, y) ||
-        !isFilled(x + 1, y) ||
-        !isFilled(x, y - 1) ||
-        !isFilled(x, y + 1)
-      ) {
-        edgeCount++;
+  const rallies = new Map();
+  for (const p of players.values()) if (p.rally > now) rallies.set(p.owner, p);
+
+  for (const c of creatures.values()) {
+    c.hp -= dt * 0.8; // 空腹
+    c.cool -= dt; c.turn -= dt;
+    if (c.hp <= 0) { creatures.delete(c.id); continue; }
+
+    // 近くの敵 > 敵の巣 > エサ の順に狙う
+    let enemy = null, nest = null, meal = null, best = 20;
+    for (const o of creatures.values()) {
+      const d = dist(c, o);
+      if (o.s.owner !== c.s.owner && d < best) { enemy = o; best = d; }
+    }
+    if (!enemy) for (const s of species.values()) {
+      if (s.owner !== c.s.owner && s.nest > 0 && dist(c, s) < 20) { nest = s; break; }
+    }
+    if (!enemy && !nest) {
+      best = 25;
+      for (const f of food) { const d = dist(c, f); if (d < best) { meal = f; best = d; } }
+    }
+
+    const leader = rallies.get(c.s.owner);
+    let target = enemy || nest || meal;
+    if (leader && dist(c, leader) > 6) target = leader;
+    else if (!target && c.s.nest > 0 && dist(c, c.s) > 40) target = c.s;
+
+    if (target) {
+      const d = dist(c, target) || 1;
+      c.vx = (target.x - c.x) / d; c.vy = (target.y - c.y) / d;
+    } else if (c.turn <= 0) {
+      const a = Math.random() * Math.PI * 2;
+      c.vx = Math.cos(a); c.vy = Math.sin(a); c.turn = 1 + Math.random() * 2;
+    }
+    if (!target || dist(c, target) > 1.5) {
+      c.x += c.vx * c.s.st.speed * dt;
+      c.y += c.vy * c.s.st.speed * dt;
+    }
+
+    const atk = c.s.st.atk * (1 + (c.level - 1) * 0.25);
+    if (enemy && c.cool <= 0 && dist(c, enemy) < 4) {
+      enemy.hp -= atk; c.cool = 0.8;
+      if (enemy.hp <= 0) { creatures.delete(enemy.id); gainXp(c, 3); c.hp = Math.min(c.max, c.hp + 25); }
+    } else if (nest && c.cool <= 0 && dist(c, nest) < 5) {
+      nest.nest -= atk; c.cool = 1;
+      if (nest.nest <= 0) news(`${c.s.name} の生き物が ${nest.name} の巣を壊した！`);
+    }
+    const i = food.findIndex(f => dist(c, f) < 2.5);
+    if (i >= 0) {
+      food.splice(i, 1);
+      c.hp = Math.min(c.max, c.hp + 25);
+      gainXp(c, 1);
+      if (c.s.nest > 0 && c.s.level < 5 && ++c.s.growth >= c.s.level * 10) {
+        c.s.growth = 0; c.s.level++;
+        c.s.nestMax += 100; c.s.nest = c.s.nestMax;
+        news(`${c.s.name} の巣がレベル${c.s.level}に成長した！`);
       }
     }
   }
 
-  let element = 'normal';
-  let maxCount = -1;
-  for (const [k, v] of Object.entries(colorCounts)) {
-    if (v > maxCount) {
-      maxCount = v;
-      element = k;
-    }
+  // 巣も生き残りもなくなった種は絶滅
+  for (const s of species.values()) {
+    if (s.nest > 0 || [...creatures.values()].some(c => c.s === s)) continue;
+    species.delete(s.id);
+    broadcast({ type: 'extinct', id: s.id });
+    news(`${s.name} の種が絶滅した…`);
   }
-
-  const edgeRatio = filled > 0 ? edgeCount / filled : 0.5;
-  const maxHp = Math.round(50 + filled * 1.4);
-  const atk = Math.round(8 + edgeRatio * 24 + (element === 'fire' || element === 'dark' ? 4 : 0));
-  const speed = Math.max(0.45, Math.min(2.2, 2.0 - filled * 0.012 + (element === 'electric' ? 0.35 : 0)));
-
-  let role = 'バランス型';
-  if (filled >= 65) role = '高HPタンク';
-  else if (filled <= 24) role = '高速回避型';
-  else if (edgeRatio >= 0.65) role = '攻撃特化';
-
-  return {
-    element,
-    maxHp,
-    atk,
-    speed,
-    role,
-    filled,
-    edgeRatio: Number(edgeRatio.toFixed(2))
-  };
 }
+
+let frame = 0;
+setInterval(() => {
+  tick(0.1);
+  if (++frame % 2) return;
+  broadcast({
+    type: 'world',
+    species: [...species.values()].map(s => [s.id, Math.max(0, s.nest), s.nestMax, s.level]),
+    creatures: [...creatures.values()].map(c => [c.id, c.s.id, +c.x.toFixed(1), +c.y.toFixed(1), c.hp / c.max, c.level]),
+    food: food.map(f => [Math.round(f.x), Math.round(f.y)])
+  });
+}, 100);
 
 const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('Pixel Eco WebSocket Server is running!');
+  if (req.url.split('?')[0] !== '/') { res.writeHead(404); return res.end(); }
+  fs.readFile(path.join(__dirname, 'index.html'), (err, html) => {
+    if (err) { res.writeHead(500); return res.end('index.html not found'); }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(html);
+  });
 });
 
-const wss = new WebSocketServer({ server });
+const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
 
-function broadcast(data) {
-  if (typeof wss === 'undefined') return;
+function broadcast(data, except) {
   const msg = JSON.stringify(data);
-  for (const client of wss.clients) {
-    if (client.readyState === 1) client.send(msg);
+  for (const ws of players.keys()) {
+    if (ws !== except && ws.readyState === 1) ws.send(msg);
   }
 }
 
-function addLog(text) {
-  battleLogs.unshift({ text, time: new Date().toLocaleTimeString('ja-JP') });
-  if (battleLogs.length > 40) battleLogs.pop();
-  broadcast({ type: 'log', entry: battleLogs[0] });
-}
+function handle(ws, m) {
+  let p = players.get(ws);
 
-function updateRanking(owner, deltaWins = 0, deltaKills = 0, isBoss = false) {
-  if (!rankings.has(owner)) {
-    rankings.set(owner, { owner, wins: 0, kills: 0, bossCount: 0 });
+  if (m.type === 'hello') {
+    const sprite = cleanSprite(m.sprite);
+    if (p || !sprite || !isCoord(m.x) || !isCoord(m.y)) return;
+    if (typeof m.key !== 'string' || m.key.length > 40) return;
+    if (!owners.has(m.key)) owners.set(m.key, nextId++);
+    p = { owner: owners.get(m.key), rally: 0, id: nextId++, name: cleanName(m.name), x: m.x, y: m.y, sprite };
+    ws.send(JSON.stringify({
+      type: 'welcome',
+      owner: p.owner,
+      species: [...species.values()].map(publicSpecies),
+      pixels: Array.from(pixels, ([k, c]) => [...k.split(',').map(Number), c]),
+      players: Array.from(players.values())
+    }));
+    players.set(ws, p);
+    broadcast({ type: 'join', player: p }, ws);
+    return;
   }
-  const r = rankings.get(owner);
-  r.wins += deltaWins;
-  r.kills += deltaKills;
-  if (isBoss) r.bossCount += 1;
-}
+  if (!p) return;
 
-function spawnUnitFromNest(nest) {
-  const id = 'u' + nextId++;
-  const unit = {
-    id,
-    nestId: nest.id,
-    owner: nest.owner,
-    name: nest.name,
-    element: nest.element,
-    role: nest.role,
-    x: nest.x + nest.w / 2,
-    y: nest.y + nest.h / 2,
-    vx: (Math.random() - 0.5) * nest.speed * 2,
-    vy: (Math.random() - 0.5) * nest.speed * 2,
-    hp: nest.maxHp,
-    maxHp: nest.maxHp,
-    atk: nest.atk,
-    speed: nest.speed,
-    w: nest.w,
-    h: nest.h,
-    pixels: nest.pixels,
-    wins: 0,
-    isBoss: false,
-    attackCooldown: 0
-  };
-  units.set(id, unit);
-  return unit;
-}
+  if (m.type === 'nest') {
+    const error = createNest(p, m);
+    if (error) ws.send(JSON.stringify({ type: 'news', text: error }));
+  } else if (m.type === 'rally') {
+    p.rally = Date.now() + 10000;
+  } else if (m.type === 'move' && isCoord(m.x) && isCoord(m.y)) {
+    p.x = m.x; p.y = m.y;
+    broadcast({ type: 'move', id: p.id, x: p.x, y: p.y }, ws);
+  } else if (m.type === 'name') {
+    p.name = cleanName(m.name);
+    broadcast({ type: 'name', id: p.id, name: p.name }, ws);
+  } else if (m.type === 'sprite') {
+    const sprite = cleanSprite(m.sprite);
+    if (!sprite) return;
+    p.sprite = sprite;
+    broadcast({ type: 'sprite', id: p.id, sprite }, ws);
+  } else if (m.type === 'draw') {
+    if (!Array.isArray(m.pts) || m.pts.length > 200) return;
+    if (m.color !== null && !isColor(m.color)) return;
+    const now = Date.now();
+    if (now - ws.windowStart > 1000) { ws.windowStart = now; ws.dots = 0; }
+    ws.dots += m.pts.length;
+    if (ws.dots > MAX_DOTS_PER_SEC) return;
 
-function createNest(owner, name, x, y, w, h, pixels) {
-  const stats = analyzeSprite(pixels, w, h);
-  const id = 'n' + nextId++;
-  const nest = {
-    id,
-    owner: owner || 'ななし',
-    name: name || `${ELEM_NAMES[stats.element]}の生き物`,
-    x,
-    y,
-    w,
-    h,
-    pixels,
-    element: stats.element,
-    role: stats.role,
-    maxHp: stats.maxHp,
-    nestHp: stats.maxHp * 3,
-    maxNestHp: stats.maxHp * 3,
-    atk: stats.atk,
-    speed: stats.speed,
-    spawnTimer: 6
-  };
-  nests.set(id, nest);
-
-  for (let py = 0; py < h; py++) {
-    for (let px = 0; px < w; px++) {
-      const c = pixels[py * w + px];
-      const gx = x + px;
-      const gy = y + py;
-      if (c && gx >= 0 && gy >= 0 && gx < GRID_W && gy < GRID_H) {
-        canvasPixels[gy * GRID_W + gx] = c;
-      }
+    const applied = [];
+    for (const pt of m.pts) {
+      if (!Array.isArray(pt) || !isCell(pt[0]) || !isCell(pt[1])) continue;
+      const key = pt[0] + ',' + pt[1];
+      if (m.color === null) pixels.delete(key);
+      else if (pixels.has(key) || pixels.size < MAX_PIXELS) pixels.set(key, m.color);
+      else continue;
+      applied.push([pt[0], pt[1]]);
     }
+    if (applied.length) broadcast({ type: 'draw', pts: applied, color: m.color }, ws);
   }
-
-  spawnUnitFromNest(nest);
-  addLog(`✨ ${nest.owner} が「${nest.name}」(${ELEM_NAMES[nest.element]} / ${nest.role}) を召喚！`);
-  broadcast({ type: 'nest_created', nest });
-  return nest;
 }
 
-function seedWild() {
-  const samples = [
-    { name: '炎スライム', color: '#ff4d4f', x: 18, y: 18 },
-    { name: '水クラゲ', color: '#1890ff', x: 88, y: 20 },
-    { name: '草リーフ', color: '#52c41a', x: 24, y: 56 },
-    { name: '雷ピコ', color: '#fadb14', x: 86, y: 54 }
-  ];
-  samples.forEach((s) => {
-    const w = 6;
-    const h = 6;
-    const pixels = new Array(w * h).fill(null);
-    for (let y = 1; y < 5; y++) {
-      for (let x = 1; x < 5; x++) pixels[y * w + x] = s.color;
-    }
-    pixels[0 * w + 2] = s.color;
-    pixels[0 * w + 3] = s.color;
-    createNest('野生', s.name, s.x, s.y, w, h, pixels);
+wss.on('connection', ws => {
+  ws.alive = true;
+  ws.windowStart = 0;
+  ws.dots = 0;
+  ws.on('pong', () => ws.alive = true);
+  ws.on('error', e => console.error('WS Error:', e.message));
+  ws.on('message', raw => {
+    try { handle(ws, JSON.parse(raw.toString())); }
+    catch (e) { console.error('Message Error:', e.message); }
   });
-}
-
-// wss 初期化後に初期データを生成
-seedWild();
-
-wss.on('connection', (ws) => {
-  ws.send(JSON.stringify({
-    type: 'init',
-    gridW: GRID_W,
-    gridH: GRID_H,
-    pixels: canvasPixels,
-    nests: Array.from(nests.values()),
-    units: Array.from(units.values()),
-    logs: battleLogs,
-    rankings: Array.from(rankings.values()).sort((a, b) => b.wins - a.wins).slice(0, 10)
-  }));
-
-  ws.on('message', (raw) => {
-    try {
-      const msg = JSON.parse(raw.toString());
-      if (msg.type === 'draw') {
-        const { x, y, color } = msg;
-        if (x >= 0 && y >= 0 && x < GRID_W && y < GRID_H) {
-          canvasPixels[y * GRID_W + x] = color || null;
-          broadcast({ type: 'draw', x, y, color });
-        }
-      } else if (msg.type === 'summon') {
-        const { owner, name, x, y, w, h, pixels } = msg;
-        if (w > 0 && h > 0 && Array.isArray(pixels) && pixels.length === w * h) {
-          createNest(owner, name, x, y, w, h, pixels);
-        }
-      } else if (msg.type === 'clear_all') {
-        canvasPixels.fill(null);
-        nests.clear();
-        units.clear();
-        rankings.clear();
-        battleLogs.length = 0;
-        broadcast({ type: 'clear_all' });
-        seedWild();
-      }
-    } catch (e) {
-      console.error('WS Error:', e);
-    }
+  ws.on('close', () => {
+    const p = players.get(ws);
+    if (!p) return;
+    players.delete(ws);
+    broadcast({ type: 'leave', id: p.id });
   });
 });
 
-// メインゲームループ (20Hz)
-const TICK = 1000 / 20;
-let stateBroadcastCounter = 0;
-
+// 応答のない接続を切断（残像プレイヤー防止）
 setInterval(() => {
-  const dt = 0.05;
-
-  for (const nest of nests.values()) {
-    nest.spawnTimer -= dt;
-    if (nest.spawnTimer <= 0) {
-      nest.spawnTimer = 9;
-      let aliveFromNest = 0;
-      for (const u of units.values()) if (u.nestId === nest.id) aliveFromNest++;
-      if (aliveFromNest < 2) spawnUnitFromNest(nest);
-    }
+  for (const ws of wss.clients) {
+    if (!ws.alive) { ws.terminate(); continue; }
+    ws.alive = false;
+    ws.ping();
   }
+}, 30000);
 
-  const unitList = Array.from(units.values());
-
-  for (const u of unitList) {
-    if (u.attackCooldown > 0) u.attackCooldown -= dt;
-    if (Math.random() < 0.04) {
-      const ang = Math.random() * Math.PI * 2;
-      u.vx = Math.cos(ang) * u.speed;
-      u.vy = Math.sin(ang) * u.speed;
-    }
-    u.x += u.vx * dt * 10;
-    u.y += u.vy * dt * 10;
-    if (u.x < 2) { u.x = 2; u.vx = Math.abs(u.vx); }
-    if (u.y < 2) { u.y = 2; u.vy = Math.abs(u.vy); }
-    if (u.x > GRID_W - 2) { u.x = GRID_W - 2; u.vx = -Math.abs(u.vx); }
-    if (u.y > GRID_H - 2) { u.y = GRID_H - 2; u.vy = -Math.abs(u.vy); }
-  }
-
-  for (let i = 0; i < unitList.length; i++) {
-    for (let j = i + 1; j < unitList.length; j++) {
-      const a = unitList[i];
-      const b = unitList[j];
-      if (!units.has(a.id) || !units.has(b.id)) continue;
-      if (a.nestId === b.nestId) continue;
-
-      const dist = Math.hypot(a.x - b.x, a.y - b.y);
-      if (dist < 4.5 && a.attackCooldown <= 0 && b.attackCooldown <= 0) {
-        const multA = getMultiplier(a.element, b.element);
-        const multB = getMultiplier(b.element, a.element);
-        const dmgA = Math.round(a.atk * multA * (a.isBoss ? 1.5 : 1));
-        const dmgB = Math.round(b.atk * multB * (b.isBoss ? 1.5 : 1));
-
-        b.hp -= dmgA;
-        a.hp -= dmgB;
-        a.attackCooldown = 0.7;
-        b.attackCooldown = 0.7;
-
-        if (b.hp <= 0) {
-          units.delete(b.id);
-          a.wins += 1;
-          a.hp = Math.min(a.maxHp, a.hp + 20);
-          let becameBoss = false;
-          if (!a.isBoss && a.wins >= 3) {
-            a.isBoss = true;
-            a.maxHp = Math.round(a.maxHp * 1.8);
-            a.hp = a.maxHp;
-            becameBoss = true;
-            addLog(`👑 ${a.owner} の「${a.name}」がヌシ（レイドボス）に進化！`);
-          } else {
-            addLog(`⚔️ 「${a.name}」が「${b.name}」を撃破！(${ELEM_NAMES[a.element]})`);
-          }
-          updateRanking(a.owner, 1, 1, becameBoss);
-        } else if (a.hp <= 0) {
-          units.delete(a.id);
-          b.wins += 1;
-          b.hp = Math.min(b.maxHp, b.hp + 20);
-          let becameBoss = false;
-          if (!b.isBoss && b.wins >= 3) {
-            b.isBoss = true;
-            b.maxHp = Math.round(b.maxHp * 1.8);
-            b.hp = b.maxHp;
-            becameBoss = true;
-            addLog(`👑 ${b.owner} の「${b.name}」がヌシ（レイドボス）に進化！`);
-          } else {
-            addLog(`⚔️ 「${b.name}」が「${a.name}」を撃破！(${ELEM_NAMES[b.element]})`);
-          }
-          updateRanking(b.owner, 1, 1, becameBoss);
-        }
-      }
-    }
-  }
-
-  for (const u of units.values()) {
-    if (u.attackCooldown > 0) continue;
-    for (const nest of nests.values()) {
-      if (nest.id === u.nestId) continue;
-      const dist = Math.hypot(u.x - (nest.x + nest.w / 2), u.y - (nest.y + nest.h / 2));
-      if (dist < 5.5) {
-        nest.nestHp -= Math.round(u.atk * 0.6);
-        u.attackCooldown = 1.0;
-        if (nest.nestHp <= 0) {
-          nests.delete(nest.id);
-          addLog(`💥 ${u.owner} の「${u.name}」が ${nest.owner} の巣「${nest.name}」を破壊！`);
-          updateRanking(u.owner, 2, 0, false);
-          broadcast({ type: 'nest_destroyed', nestId: nest.id });
-        }
-        break;
-      }
-    }
-  }
-
-  stateBroadcastCounter++;
-  if (stateBroadcastCounter >= 2) {
-    stateBroadcastCounter = 0;
-    broadcast({
-      type: 'state',
-      units: Array.from(units.values()).map((u) => ({
-        id: u.id,
-        nestId: u.nestId,
-        owner: u.owner,
-        name: u.name,
-        element: u.element,
-        x: u.x,
-        y: u.y,
-        hp: u.hp,
-        maxHp: u.maxHp,
-        w: u.w,
-        h: u.h,
-        pixels: u.pixels,
-        wins: u.wins,
-        isBoss: u.isBoss
-      })),
-      nests: Array.from(nests.values()).map((n) => ({
-        id: n.id,
-        nestHp: n.nestHp,
-        maxNestHp: n.maxNestHp
-      })),
-      rankings: Array.from(rankings.values()).sort((a, b) => b.wins - a.wins).slice(0, 10)
-    });
-  }
-}, TICK);
-
-server.listen(PORT, () => {
-  console.log(`Pixel Eco server listening on port ${PORT}`);
-});
+server.listen(PORT, () => console.log(`Pixel Eco server listening on port ${PORT}`));
