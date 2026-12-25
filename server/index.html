@@ -35,6 +35,15 @@
   dialog, dialog * { touch-action:pan-y; }
   input, select { font-size:16px !important; }
   #note { font-size:12px; color:#c0262d; margin:0 0 8px; }
+  #menu { right:8px; top:50%; transform:translateY(-50%); flex-direction:column; align-items:stretch; }
+  #rank { left:8px; top:50%; transform:translateY(-50%); flex-direction:column; align-items:flex-start; font-size:13px; max-width:240px; }
+  #rank ol { margin:0; padding-left:22px; }
+  #del { color:#c0262d; border-color:#c0262d; margin-right:auto; }
+  #login { position:fixed; inset:0; z-index:10; display:grid; place-items:center; padding:16px; background:rgba(29,36,51,.55); }
+  #loginForm { display:grid; gap:10px; width:min(340px,100%); padding:24px; background:#fff; border:2px solid var(--ink); border-radius:14px; }
+  #loginForm h1, #loginForm p { margin:0; text-align:center; }
+  #loginForm input { user-select:text; -webkit-user-select:text; padding:10px; }
+  #loginNote { color:#c0262d; font-size:13px; min-height:1.4em; }
   #custom { width:30px; height:30px; padding:0; border:0; background:none; }
   button,input { font:inherit; font-size:13px; border:1px solid var(--line); border-radius:6px; background:#fff; color:var(--ink); padding:6px 10px; }
   button { cursor:pointer; }
@@ -60,13 +69,28 @@
   <span class="sep"></span>
   <button id="undo">戻す</button>
   <button id="redo">進む</button>
-  <span class="sep"></span>
-  <button data-mode="avatar">自分の姿にする</button>
-  <button id="nestBtn">種と巣</button>
 </div>
-<div id="under"><input id="name" maxlength="12" placeholder="なまえ" aria-label="なまえ"><span id="hint"></span><span><span id="status">ひとりで遊び中</span><br><span id="pos"></span></span></div>
+<div id="under"><b id="who"></b><span id="hint"></span><span><span id="status">ひとりで遊び中</span><br><span id="pos"></span></span></div>
 <div id="stick" aria-label="移動スティック"><div id="knob"></div></div>
 <button id="rally">集合</button>
+<div class="panel" id="menu">
+  <button id="nestBtn">種と巣</button>
+  <button data-mode="avatar">自分の姿</button>
+  <button id="rankBtn">ランキング</button>
+  <button id="logout">ログアウト</button>
+</div>
+<div class="panel" id="rank" hidden><b>ランキング</b><ol id="rankList"></ol><small>撃破1点・巣の破壊20点・生き物2点・巣レベル5点</small></div>
+<div id="login">
+  <form id="loginForm">
+    <h1>Pixel Eco</h1>
+    <p>描いた生き物を育てる世界</p>
+    <input id="user" autocomplete="username" placeholder="名前（2〜12文字）" maxlength="12">
+    <input id="pass" type="password" autocomplete="current-password" placeholder="パスワード（8文字以上）" maxlength="64">
+    <p id="loginNote" role="alert">接続しています…</p>
+    <button class="on" value="login">ログイン</button>
+    <button value="register">アカウントを作る</button>
+  </form>
+</div>
 
 <dialog id="dlg">
   <label>対象<select id="target"></select></label>
@@ -84,7 +108,7 @@
   <label>行動範囲<select id="range">
     <option value="normal">ふつう</option><option value="near">巣の近く</option><option value="far">広く遠くまで</option></select></label>
   <p id="note"></p>
-  <div class="art"><button id="save" class="on">決定</button><button id="close">閉じる</button></div>
+  <div class="art"><button id="del" hidden>この種を消す</button><button id="save" class="on">決定</button><button id="close">閉じる</button></div>
 </dialog>
 
 <script>
@@ -101,13 +125,12 @@
   const others = new Map();   // id -> player
   const species = new Map();  // id -> 種
   let creatures = new Map(), food = [], owner = 0;
-  let key = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
-  try { key = localStorage.getItem('pe-key') || key; localStorage.setItem('pe-key', key); } catch {}
 
   const rand = () => Math.floor(Math.random() * 301) - 150;
   const me = { name: 'プレイヤー', x: rand(), y: rand(), sprite: defaultSprite() };
-  try { me.name = localStorage.getItem('pe-name') || me.name; } catch {}
-  $('name').value = me.name;
+  let token = '', loggedIn = false;
+  try { token = localStorage.getItem('pe-token') || ''; } catch {}
+  const saveToken = t => { token = t; try { localStorage.setItem('pe-token', t); } catch {} };
 
   let mode = 'draw', color = COLORS[0], cell = 8, ws = null, retry = 1000;
   let pointer = null, last = null, start = null;
@@ -152,15 +175,25 @@
 
   function connect() {
     const url = SERVER_URL || (location.host ? (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host : '');
-    if (!url) return;
+    if (!url) return showLogin('サーバーのURL（npm start や Render）から開いてください。');
     ws = new WebSocket(url);
     ws.onopen = () => {
       retry = 1000;
-      send({ type: 'hello', key, name: me.name, x: me.x, y: me.y, sprite: me.sprite });
+      if (token) auth('token');
+      else $('loginNote').textContent = '';
     };
     ws.onmessage = e => {
       const m = JSON.parse(e.data);
-      if (m.type === 'welcome') {
+      if (m.type === 'authError') { saveToken(''); showLogin(m.text); }
+      else if (m.type === 'kicked') { ws.onclose = null; showLogin('別の端末でログインされました。再読み込みしてください。'); }
+      else if (m.type === 'rank') {
+        $('rankList').replaceChildren(...m.list.map(r => Object.assign(document.createElement('li'),
+          { textContent: `${r.name}　${r.score}点（撃破${r.kills}・破壊${r.broken}）` })));
+      }
+      else if (m.type === 'welcome') {
+        saveToken(m.token); loggedIn = true; $('login').hidden = true; $('pass').value = '';
+        me.name = m.name; me.sprite = m.sprite; me.img = makeImage(m.sprite);
+        $('who').textContent = m.name;
         pixels.clear(); chunks.clear(); others.clear();
         m.pixels.forEach(([x, y, c]) => setPixel(x, y, c));
         m.players.forEach(addPlayer);
@@ -191,12 +224,30 @@
       }
     };
     ws.onclose = () => {
+      showLogin('再接続中…');
       others.clear();
       $('status').textContent = '再接続中…';
       setTimeout(connect, retry);
       retry = Math.min(retry * 2, 15000);
     };
   }
+
+  // --- ログイン ---
+  function showLogin(text) {
+    loggedIn = false; pointer = null; keys.clear(); $('dlg').close();
+    $('login').hidden = false; $('loginNote').textContent = text;
+  }
+  function auth(mode) {
+    send({ type: 'auth', mode, token, name: $('user').value, pass: $('pass').value, x: me.x, y: me.y, sprite: me.sprite });
+  }
+  $('loginForm').onsubmit = e => {
+    e.preventDefault();
+    if (!ws || ws.readyState !== 1) return $('loginNote').textContent = 'サーバーに接続できていません。少し待ってください。';
+    $('loginNote').textContent = '確認中…';
+    auth(e.submitter?.value || 'login');
+  };
+  $('logout').onclick = () => { send({ type: 'logout' }); saveToken(''); location.reload(); };
+  $('rankBtn').onclick = () => $('rank').hidden = !$('rank').hidden;
 
   // --- 操作 ---
   let size = 1, action = null, undoStack = [], redoStack = [];
@@ -385,6 +436,7 @@
   function showTarget() {
     const s = species.get(+$('target').value);
     $('artRow').hidden = $('kindRow').hidden = !!s;
+    $('del').hidden = !s;
     $('title').value = s ? s.title : draft.title || '';
     $('temper').value = s ? s.temper : 'normal';
     $('range').value = s ? s.range : 'normal';
@@ -404,6 +456,12 @@
   $('pickBody').onclick = () => choose('nest');
   $('pickNest').onclick = () => choose('nestArt');
   $('close').onclick = () => $('dlg').close();
+  $('del').onclick = () => {
+    const s = species.get(+$('target').value);
+    if (!s || !confirm(`「${s.title}」を消します。巣も生き物も元に戻せません。`)) return;
+    send({ type: 'delete', id: s.id });
+    $('dlg').close();
+  };
   $('save').onclick = () => {
     if (!ws || ws.readyState !== 1) return $('note').textContent = 'サーバーに接続していません。';
     const settings = { title: $('title').value, temper: $('temper').value, range: $('range').value };
@@ -478,13 +536,8 @@
   // PCの Ctrl＋ホイール（トラックパッドのピンチ）でもページは拡大しない
   addEventListener('wheel', e => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
 
-  $('name').onchange = e => {
-    me.name = e.target.value.trim() || 'プレイヤー';
-    try { localStorage.setItem('pe-name', me.name); } catch {}
-    send({ type: 'name', name: me.name });
-  };
   addEventListener('keydown', e => {
-    if (e.target.tagName === 'INPUT' || $('dlg').open) return;
+    if (e.target.tagName === 'INPUT' || $('dlg').open || !loggedIn) return;
     if (e.ctrlKey || e.metaKey) {
       if (e.code === 'KeyZ') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
       return;
