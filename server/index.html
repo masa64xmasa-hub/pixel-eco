@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, user-scalable=no">
 <title>Pixel Eco</title>
 <style>
   :root { --ink:#1d2433; --paper:#fbfcfe; --line:#d5dbe7; --accent:#2f5bea; }
@@ -30,6 +30,10 @@
   .art { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:8px; }
   .art canvas { width:40px; height:40px; object-fit:contain; image-rendering:pixelated; }
   [hidden] { display:none !important; }
+  /* ページの拡大を止める（入力欄は16px未満だとiPadが自動で拡大する） */
+  html, body, body * { touch-action:none; }
+  dialog, dialog * { touch-action:pan-y; }
+  input, select { font-size:16px !important; }
   #note { font-size:12px; color:#c0262d; margin:0 0 8px; }
   #custom { width:30px; height:30px; padding:0; border:0; background:none; }
   button,input { font:inherit; font-size:13px; border:1px solid var(--line); border-radius:6px; background:#fff; color:var(--ink); padding:6px 10px; }
@@ -466,7 +470,11 @@
     zoomAt(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX, e.clientY);
   }, { passive: false });
   // iPadのSafariでページ全体が拡大されるのを防ぐ
-  document.addEventListener('gesturestart', e => e.preventDefault());
+  const block = e => e.preventDefault();
+  ['gesturestart', 'gesturechange', 'gestureend', 'dblclick'].forEach(t => document.addEventListener(t, block, { passive: false }));
+  document.addEventListener('touchmove', e => { if (e.touches.length > 1) e.preventDefault(); }, { passive: false });
+  // PCの Ctrl＋ホイール（トラックパッドのピンチ）でもページは拡大しない
+  addEventListener('wheel', e => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
 
   $('name').onchange = e => {
     me.name = e.target.value.trim() || 'プレイヤー';
