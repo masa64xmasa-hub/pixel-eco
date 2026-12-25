@@ -60,6 +60,8 @@
 <div class="panel" id="tools">
   <button data-mode="draw" class="on">ペン</button>
   <button data-mode="erase">消しゴム</button>
+  <button data-mode="rect">四角</button>
+  <button data-mode="circle">丸</button>
   <button data-size="1" class="on">細</button>
   <button data-size="3">中</button>
   <button data-size="7">太</button>
@@ -310,10 +312,13 @@
   }
 
   // 2点間を太さ付きの線でつなぐ
-  function stroke(a, b) {
+  function stroke(a, b) { paint([[a, b]]); }
+  function paint(lines) {
+    const changed = new Map();
+    for (const [a, b] of lines) {
     const n = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y), 1);
     const col = mode === 'erase' ? null : color;
-    const half = Math.floor(size / 2), changed = new Map();
+    const half = Math.floor(size / 2);
     for (let i = 0; i <= n; i++) {
       const cx = Math.round(a.x + (b.x - a.x) * i / n), cy = Math.round(a.y + (b.y - a.y) * i / n);
       for (let y = cy - half; y <= cy + half; y++)
@@ -324,7 +329,25 @@
           if (action && !action.has(k)) action.set(k, [x, y, before]);
         }
     }
+    }
     apply([...changed.values()]);
+  }
+
+  // ドラッグした範囲にぴったり収まる四角・丸を、すき間のない線の集まりにする
+  const shaping = () => mode === 'rect' || mode === 'circle';
+  function shapeLines(a, b) {
+    const x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x), y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y);
+    let pts;
+    if (mode === 'rect') pts = [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
+    else {
+      const rx = (x1 - x0) / 2, ry = (y1 - y0) / 2;
+      const n = Math.max(16, Math.ceil(Math.max(rx, ry) * 4));
+      pts = Array.from({ length: n }, (_, i) => ({
+        x: Math.round(x0 + rx + rx * Math.cos(i / n * Math.PI * 2)),
+        y: Math.round(y0 + ry + ry * Math.sin(i / n * Math.PI * 2))
+      }));
+    }
+    return pts.map((p, i) => [p, pts[(i + 1) % pts.length]]);
   }
 
   function history(from, to) {
@@ -408,6 +431,12 @@
     }
     if (!pointer || e.pointerId !== pointer.id) return;
     if (painting()) finishAction();
+    else if (shaping()) {
+      const end = toWorld(e);
+      if (e.type === 'pointerup' && (end.x !== start.x || end.y !== start.y)) {
+        action = new Map(); paint(shapeLines(start, end)); finishAction();
+      }
+    }
     else if (e.type === 'pointerup') capture(start, toWorld(e));
     pointer = null;
   };
@@ -479,7 +508,8 @@
   }
   function openDialog() {
     const select = $('target');
-    select.replaceChildren(new Option('新しい種を作る', ''), ...mySpecies().map(s => new Option(s.title + ' を編集', s.id)));
+    const mine = mySpecies();   // 種は1人1つ。持っていれば編集だけ
+    select.replaceChildren(...(mine.length ? mine.map(s => new Option(s.title + ' を編集', s.id)) : [new Option('新しい種を作る', '')]));
     preview('bodyView', draft.body);
     preview('nestView', draft.nest);
     showTarget();
@@ -515,6 +545,8 @@
   const HINTS = {
     draw: '1本指で描く／2本指で移動・拡大／2本指タップで戻す',
     erase: '1本指で消す／2本指で移動・拡大',
+    rect: '斜めにドラッグして四角を描く（指を離すと確定）',
+    circle: '斜めにドラッグして丸を描く（指を離すと確定）',
     avatar: '自分の姿にしたい絵を囲んでください',
     nest: '生き物にしたい絵を囲んでください（24×24まで）',
     nestArt: '巣にしたい絵を囲んでください（40×40まで）'
@@ -541,7 +573,7 @@
     b.onclick = () => {
       color = c;
       document.querySelectorAll('.sw').forEach(s => s.classList.toggle('on', s === b));
-      setMode('draw');
+      if (!shaping()) setMode('draw');
     };
     $('palette').append(b, ' ');
   });
@@ -564,7 +596,7 @@
   $('custom').oninput = e => {
     color = e.target.value;
     document.querySelectorAll('.sw').forEach(b => b.classList.remove('on'));
-    setMode('draw');
+    if (!shaping()) setMode('draw');
   };
   document.querySelectorAll('[data-size]').forEach(b => b.onclick = () => {
     size = +b.dataset.size;
@@ -773,7 +805,15 @@
     }
     drawPlayer(me, ox + me.x * cell, oy + me.y * cell, true);
 
-    if (!painting() && pointer) {
+    if (shaping() && pointer) {   // 指を離す前の下書き
+      ctx.strokeStyle = color; ctx.globalAlpha = 0.45; ctx.lineWidth = size * cell; ctx.lineJoin = 'miter';
+      const at = p => [ox + (p.x + 0.5) * cell, oy + (p.y + 0.5) * cell];
+      ctx.beginPath();
+      shapeLines(start, last).forEach(([p], i) => i ? ctx.lineTo(...at(p)) : ctx.moveTo(...at(p)));
+      ctx.closePath(); ctx.stroke(); ctx.globalAlpha = 1;
+      ctx.fillStyle = '#1d2433'; ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(`${Math.abs(last.x - start.x) + 1} × ${Math.abs(last.y - start.y) + 1}`, ...at(last).map((v, i) => i ? v + 22 : v));
+    } else if (!painting() && pointer) {
       const x = Math.min(start.x, last.x), y = Math.min(start.y, last.y);
       ctx.strokeStyle = '#2f5bea'; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
       ctx.strokeRect(ox + x * cell, oy + y * cell,
