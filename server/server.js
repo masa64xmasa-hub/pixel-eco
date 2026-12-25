@@ -18,7 +18,15 @@ let nextId = 1;
 const villages = new Map();     // 種id -> 村
 const wallOwners = new Map();   // 城壁のドット "x,y" -> Set(持ち主)
 const wallDamage = new Map();   // "x,y" -> 受けたダメージ
-let dirty = true, villageMsg = '';
+let dirty = true, villageMsg = '', wallsChanged = true, lastDraw = 0, lastScan = 0;
+
+// このドットの変化で村の形が変わりうるときだけ、計算し直す
+function touched(k, added) {
+  lastDraw = Date.now();
+  if (!added) { if (wallOwners.has(k)) dirty = true; return; }   // 消すと破れるのは城壁だけ
+  const waiting = [...species.values()].some(s => s.nest > 0 && !villages.has(s.id));
+  if (waiting || [...villages.values()].some(v => v.inside.has(k))) dirty = true;
+}
 
 const isColor = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
 const isCoord = v => Number.isFinite(v) && Math.abs(v) <= LIMIT;
@@ -53,8 +61,10 @@ function publicVillages() {
 }
 
 function updateVillages() {
-  if (dirty) {
-    dirty = false;
+  // 描いている最中は待って、手が止まってから計算する（描き続けても3秒に1回は計算）
+  const now = Date.now();
+  if (dirty && (now - lastDraw > 600 || now - lastScan > 3000)) {
+    dirty = false; lastScan = now; wallsChanged = true;
     const before = new Set(villages.keys());
     villages.clear(); wallOwners.clear();
     const cache = [];
@@ -71,8 +81,16 @@ function updateVillages() {
     }
     for (const id of before) if (!villages.has(id) && species.has(id)) news(`「${species.get(id).title}」の村の囲いが破れた！`);
   }
-  const msg = JSON.stringify(publicVillages());
-  if (msg !== villageMsg) { villageMsg = msg; broadcast({ type: 'villages', list: JSON.parse(msg) }); }
+  if (wallsChanged) {
+    wallsChanged = false;
+    const list = publicVillages();
+    const sign = JSON.stringify(list.map(v => [v.id, v.owner, v.walls]));
+    if (sign !== villageMsg) { villageMsg = sign; return broadcast({ type: 'villages', list }); }
+  }
+  if (villages.size) broadcast({ type: 'prosper', list: [...villages.keys()].map(id => {
+    const prosper = species.get(id)?.prosper || 0;
+    return [id, V.tier(prosper), Math.floor(prosper)];
+  }) });
 }
 setInterval(updateVillages, 1000);
 
@@ -202,6 +220,13 @@ function editSpecies(p, m) {
   s.title = cleanTitle(m.title);
   s.temper = pick(TEMPERS, m.temper, s.temper);
   s.range = pick(RANGES, m.range, s.range);
+  // 見た目だけを差し替える（能力は変わらない）
+  for (const [field, at, max] of [['sprite', m.bodyAt, MAX_SPRITE], ['nestSprite', m.nestAt, 40]]) {
+    const sprite = m[field] && cleanSprite(m[field], max);
+    if (!sprite || !sprite.data.some(c => c)) continue;
+    s[field] = sprite;
+    eraseSource(sprite, at && { ...at, owner: p.owner });
+  }
   broadcast({ type: 'species', species: publicSpecies(s) });
 }
 
@@ -552,10 +577,12 @@ function handle(ws, m) {
         ws.send(JSON.stringify({ type: 'draw', pts: [[pt[0], pt[1]]], color: pixels.get(key) || null }));
         continue;
       }
+      const had = pixels.has(key);
       if (m.color === null) pixels.delete(key);
       else if (pixels.has(key) || pixels.size < MAX_PIXELS) pixels.set(key, m.color);
       else continue;
-      wallDamage.delete(key); dirty = true;
+      wallDamage.delete(key);
+      if (had !== (m.color !== null)) touched(key, m.color !== null);   // 色の塗り替えは影響なし
       applied.push([pt[0], pt[1]]);
     }
     if (applied.length) broadcast({ type: 'draw', pts: applied, color: m.color }, ws);
