@@ -386,7 +386,7 @@
 
   // 画面上の点を固定したまま拡大縮小
   function zoomAt(factor, sx, sy) {
-    const next = Math.max(3, Math.min(32, cell * factor));
+    const next = Math.max(1, Math.min(32, cell * factor));
     pan.x += (sx - innerWidth / 2) * (1 / cell - 1 / next);
     pan.y += (sy - innerHeight / 2) * (1 / cell - 1 / next);
     cell = next;
@@ -449,6 +449,10 @@
     else if (e.type === 'pointerup') capture(start, toWorld(e));
     pointer = null;
   };
+
+  view.addEventListener('lostpointercapture', e => {
+    if (touches.has(e.pointerId) || pointer?.id === e.pointerId) view.onpointercancel(e);
+  });
 
   // スティック
   const stick = $('stick'), knob = $('knob');
@@ -744,6 +748,23 @@
     ctx.fillText(p.name, sx, sy - h / 2 - 6);
   }
 
+  const tile = document.createElement('canvas');
+  let tileGap = 0, gridPattern = null;
+  function drawGrid(W, H, ox, oy) {
+    let gap = cell * 4;
+    while (gap < 16) gap *= 4;   // 引いたときは点の間隔を広げる
+    if (gap !== tileGap) {
+      tileGap = gap;
+      tile.width = tile.height = Math.round(gap * dpr);
+      const g = tile.getContext('2d');
+      g.fillStyle = '#d5dbe7'; g.fillRect(0, 0, 2 * dpr, 2 * dpr);
+      gridPattern = ctx.createPattern(tile, 'repeat');
+    }
+    const k = gap / tile.width;
+    gridPattern.setTransform(new DOMMatrix([k, 0, 0, k, ox % gap, oy % gap]));
+    ctx.fillStyle = gridPattern; ctx.fillRect(0, 0, W, H);
+  }
+
   function render() {
     const W = innerWidth, H = innerHeight;
     const ox = Math.round(W / 2 - cam().x * cell), oy = Math.round(H / 2 - cam().y * cell);
@@ -751,11 +772,7 @@
     ctx.clearRect(0, 0, W, H);
     ctx.imageSmoothingEnabled = false;
 
-    // 無限に続くドットグリッド
-    ctx.fillStyle = '#d5dbe7';
-    const gap = cell * 4;
-    for (let x = ((ox % gap) + gap) % gap; x < W; x += gap)
-      for (let y = ((oy % gap) + gap) % gap; y < H; y += gap) ctx.fillRect(x, y, 2, 2);
+    drawGrid(W, H, ox, oy);
 
     const size = CHUNK * cell;
     for (let cy = Math.floor(-oy / size); cy * size + oy < H; cy++)
@@ -773,10 +790,10 @@
       for (const [k, wx, wy, owners] of wallDots) {
         const x = ox + wx * cell, y = oy + wy * cell;
         if (owners.has(owner) !== mine || x < -cell || y < -cell || x > W || y > H || !pixels.has(k)) continue;
-        ctx.rect(x + 0.5, y + 0.5, cell - 1, cell - 1);
+        cell < 4 ? ctx.rect(x, y, cell, cell) : ctx.rect(x + 0.5, y + 0.5, cell - 1, cell - 1);
       }
-      ctx.strokeStyle = mine ? '#2f5bea' : '#ef4444';
-      ctx.stroke();
+      ctx.strokeStyle = ctx.fillStyle = mine ? '#2f5bea' : '#ef4444';
+      cell < 4 ? ctx.fill() : ctx.stroke();
     }
 
     const bar = (x, y, w, ratio, col) => {
@@ -785,7 +802,11 @@
     };
     const tint = s => s.owner === owner ? '#2f5bea' : '#ef4444';
     ctx.fillStyle = '#22c55e';
-    food.forEach(([x, y]) => ctx.fillRect(ox + x * cell, oy + y * cell, cell, cell));
+    const seen = (x, y, m = 60) => x > -m && y > -m && x < W + m && y < H + m;
+    food.forEach(([x, y]) => {
+      const sx = ox + x * cell, sy = oy + y * cell;
+      if (seen(sx, sy)) ctx.fillRect(sx, sy, Math.max(2, cell), Math.max(2, cell));
+    });
     for (const d of dust) {
       const r = cell * (1.2 - d.life * 1.8);
       ctx.fillStyle = `rgba(120,130,150,${d.life})`;
@@ -812,6 +833,7 @@
       if (!s) continue;
       const k = cell * (0.5 + c.level * 0.12);   // レベルが上がると大きくなる
       const w = s.img.width * k, h = s.img.height * k, x = ox + c.x * cell, y = oy + c.y * cell;
+      if (!seen(x, y)) continue;
       drawWalking(s.img, x, y, w, h, c.anim);
       bar(x, y - h / 2 - 6, w, c.hp, tint(s));
     }
