@@ -76,10 +76,11 @@
 <div class="panel" id="menu">
   <button id="nestBtn">種と巣</button>
   <button data-mode="avatar">自分の姿</button>
+  <button id="homeBtn">帰る</button>
   <button id="rankBtn">ランキング</button>
   <button id="logout">ログアウト</button>
 </div>
-<div class="panel" id="rank" hidden><b>ランキング</b><ol id="rankList"></ol><small>撃破1点・巣の破壊20点・生き物2点・巣レベル5点</small></div>
+<div class="panel" id="rank" hidden><b>ランキング</b><ol id="rankList"></ol><small>撃破1点・巣の破壊20点・生き物2点・巣と村のレベル5点</small></div>
 <div id="login">
   <form id="loginForm">
     <h1>Pixel Eco</h1>
@@ -125,6 +126,33 @@
   const others = new Map();   // id -> player
   const species = new Map();  // id -> 種
   let creatures = new Map(), food = [], owner = 0;
+  let villages = [], walls = new Map();   // 城壁 "x,y" -> Set(持ち主)
+  function setVillages(list) {
+    villages = list; walls = new Map();
+    for (const v of list) for (const k of v.walls) {
+      if (!walls.has(k)) walls.set(k, new Set());
+      walls.get(k).add(v.owner);
+    }
+  }
+  const locked = k => walls.has(k) && !walls.get(k).has(owner);   // 他人の城壁
+  const solid = (x, y) => { const k = x + ',' + y; return pixels.has(k) && !walls.get(k)?.has(owner); };
+  // 体（3×3）が重なる壁。サーバー側の village.js と同じ判定
+  function hits(x, y) {
+    const out = [];
+    for (let cy = Math.floor(y - 1); cy <= Math.ceil(y + 1) - 1; cy++)
+      for (let cx = Math.floor(x - 1); cx <= Math.ceil(x + 1) - 1; cx++)
+        if (solid(cx, cy)) out.push(cx + ',' + cy);
+    return out;
+  }
+  function walkTo(dx, dy) {
+    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dy)) / 0.5));
+    const free = (x, y) => { const now = new Set(hits(me.x, me.y)); return hits(x, y).every(k => now.has(k)); };
+    const clamp = v => Math.max(-LIMIT, Math.min(LIMIT, v));
+    for (let i = 0; i < steps; i++) {
+      const x = clamp(me.x + dx / steps); if (free(x, me.y)) me.x = x;
+      const y = clamp(me.y + dy / steps); if (free(me.x, y)) me.y = y;
+    }
+  }
 
   const rand = () => Math.floor(Math.random() * 301) - 150;
   const me = { name: 'プレイヤー', x: rand(), y: rand(), sprite: defaultSprite() };
@@ -199,9 +227,15 @@
         m.players.forEach(addPlayer);
         owner = m.owner; species.clear(); creatures.clear();
         m.species.forEach(addSpecies);
+        setVillages(m.villages || []);
         $('status').textContent = 'オンライン';
       }
       else if (m.type === 'species') addSpecies(m.species);
+      else if (m.type === 'villages') setVillages(m.list);
+      else if (m.type === 'nestOk') {
+        undoStack = []; redoStack = [];   // 「戻す」で元の絵が復活しないようにする
+        draft.body = draft.nest = null; draft.title = '';
+      }
       else if (m.type === 'extinct') species.delete(m.id);
       else if (m.type === 'news') say(m.text);
       else if (m.type === 'world') {
@@ -266,6 +300,7 @@
   function apply(list) {
     const groups = new Map();
     for (const [x, y, c] of list) {
+      if (locked(x + ',' + y)) continue;
       setPixel(x, y, c);
       if (!groups.has(c)) groups.set(c, []);
       groups.get(c).push([x, y]);
@@ -284,7 +319,7 @@
       for (let y = cy - half; y <= cy + half; y++)
         for (let x = cx - half; x <= cx + half; x++) {
           const k = x + ',' + y, before = pixels.get(k) || null;
-          if (before === col || changed.has(k)) continue;
+          if (before === col || changed.has(k) || locked(k)) continue;
           changed.set(k, [x, y, col]);
           if (action && !action.has(k)) action.set(k, [x, y, before]);
         }
@@ -473,8 +508,6 @@
       send({ type: 'nest', ...settings, kind: $('kind').value, x: place.x, y: place.y,
         sprite: draft.body.sprite, nestSprite: draft.nest?.sprite,
         bodyAt: { x: draft.body.x, y: draft.body.y }, nestAt: draft.nest && { x: draft.nest.x, y: draft.nest.y } });
-      undoStack = []; redoStack = [];   // 「戻す」で元の絵が復活しないようにする
-      draft.body = draft.nest = null; draft.title = '';
     }
     $('dlg').close();
   };
@@ -513,7 +546,19 @@
     $('palette').append(b, ' ');
   });
 
-  $('rally').onclick = () => { send({ type: 'rally' }); say('10秒間、自分の生き物がついてきます。'); };
+  // 壁の中に閉じ込められたときや、村へ帰りたいときに使う
+  let homeIndex = 0;
+  $('homeBtn').onclick = () => {
+    const mine = [...species.values()].filter(s => s.owner === owner && s.hp > 0);
+    if (mine.length) {
+      const s = mine[homeIndex++ % mine.length];
+      me.x = s.x; me.y = s.y; say(`「${s.title}」の巣へ戻りました。`);
+    } else {
+      for (let i = 0; i < 100; i++) { me.x = rand(); me.y = rand(); if (!hits(me.x, me.y).length) break; }
+      say('別の場所へ移動しました。');
+    }
+    pan.x = pan.y = 0;
+  };
 
   $('rally').onpointerdown = () => { send({ type: 'rally' }); say('10秒間、自分の生き物がついてきます。'); };
   $('custom').oninput = e => {
@@ -606,9 +651,7 @@
     const len = Math.hypot(dx, dy);
     const power = Math.min(1, len);   // 傾きで速さが変わる
     if (len) {
-      const clamp = v => Math.max(-LIMIT, Math.min(LIMIT, v));
-      me.x = clamp(me.x + dx / len * power * SPEED * dt);
-      me.y = clamp(me.y + dy / len * power * SPEED * dt);
+      walkTo(dx / len * power * SPEED * dt, dy / len * power * SPEED * dt);
       // 歩き出したら視点を自分に戻す
       if (!gesture) { const k = Math.min(1, dt * 8); pan.x -= pan.x * k; pan.y -= pan.y * k; }
       // 描きながら移動した場合も線をつなぐ
@@ -669,6 +712,16 @@
         ctx.drawImage(c, x0, y0, Math.round(ox + (cx + 1) * size) - x0, Math.round(oy + (cy + 1) * size) - y0);
       }
 
+    // 城壁のふち取り（青＝自分、赤＝他の人）
+    ctx.lineWidth = 1;
+    for (const [k, owners] of walls) {
+      if (!pixels.has(k)) continue;
+      const [wx, wy] = k.split(',').map(Number), x = ox + wx * cell, y = oy + wy * cell;
+      if (x < -cell || y < -cell || x > W || y > H) continue;
+      ctx.strokeStyle = owners.has(owner) ? '#2f5bea' : '#ef4444';
+      ctx.strokeRect(x + 0.5, y + 0.5, cell - 1, cell - 1);
+    }
+
     const bar = (x, y, w, ratio, col) => {
       ctx.fillStyle = '#d5dbe7'; ctx.fillRect(x - w / 2, y, w, 4);
       ctx.fillStyle = col; ctx.fillRect(x - w / 2, y, w * ratio, 4);
@@ -694,6 +747,8 @@
       bar(x, y + r + 4, r * 2, s.hp / s.max, tint(s));
       ctx.fillStyle = tint(s); ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
       ctx.fillText(`${s.title}（${s.name}）Lv${s.level}`, x, y + r + 22);
+      const v = villages.find(v => v.id === s.id);
+      if (v) ctx.fillText(`${['集落', '村', '町', '城下町', '王都'][v.level - 1]}　繁栄度${v.prosper}`, x, y + r + 37);
     }
     for (const c of creatures.values()) {
       const s = species.get(c.sid);
