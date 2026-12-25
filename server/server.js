@@ -57,9 +57,10 @@ function updateVillages() {
     dirty = false;
     const before = new Set(villages.keys());
     villages.clear(); wallOwners.clear();
+    const cache = [];
     for (const s of species.values()) {
       if (s.nest <= 0) continue;
-      const v = V.findVillage(pixels, s.x, s.y);
+      const v = V.findVillage(pixels, s.x, s.y, cache);
       if (!v) continue;
       villages.set(s.id, v);
       for (const k of v.walls) {
