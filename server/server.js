@@ -10,9 +10,9 @@ const canvasPixels = new Array(GRID_W * GRID_H).fill(null);
 
 // ゲーム状態
 let nextId = 1;
-const nests = new Map();   // id -> nest
-const units = new Map();   // id -> unit
-const rankings = new Map(); // ownerName -> { owner, wins, kills, bossCount }
+const nests = new Map();      // id -> nest
+const units = new Map();      // id -> unit
+const rankings = new Map();   // ownerName -> { owner, wins, kills, bossCount }
 const battleLogs = [];
 
 const ELEM_NAMES = {
@@ -49,7 +49,6 @@ function hexToRgb(hex) {
 function classifyColor(hex) {
   const { r, g, b } = hexToRgb(hex);
   const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
   if (max < 75 || (r > 90 && b > 90 && g < 80)) return 'dark';
   if (r > 180 && g > 170 && b < 110) return 'electric';
   if (r > g + 35 && r > b + 35) return 'fire';
@@ -77,13 +76,17 @@ function analyzeSprite(pixels, w, h) {
       const elem = classifyColor(c);
       colorCounts[elem]++;
 
-      if (!isFilled(x - 1, y) || !isFilled(x + 1, y) || !isFilled(x, y - 1) || !isFilled(x, y + 1)) {
+      if (
+        !isFilled(x - 1, y) ||
+        !isFilled(x + 1, y) ||
+        !isFilled(x, y - 1) ||
+        !isFilled(x, y + 1)
+      ) {
         edgeCount++;
       }
     }
   }
 
-  // 最頻属性
   let element = 'normal';
   let maxCount = -1;
   for (const [k, v] of Object.entries(colorCounts)) {
@@ -103,7 +106,30 @@ function analyzeSprite(pixels, w, h) {
   else if (filled <= 24) role = '高速回避型';
   else if (edgeRatio >= 0.65) role = '攻撃特化';
 
-  return { element, maxHp, atk, speed, role, filled, edgeRatio: Number(edgeRatio.toFixed(2)) };
+  return {
+    element,
+    maxHp,
+    atk,
+    speed,
+    role,
+    filled,
+    edgeRatio: Number(edgeRatio.toFixed(2))
+  };
+}
+
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Pixel Eco WebSocket Server is running!');
+});
+
+const wss = new WebSocketServer({ server });
+
+function broadcast(data) {
+  if (typeof wss === 'undefined') return;
+  const msg = JSON.stringify(data);
+  for (const client of wss.clients) {
+    if (client.readyState === 1) client.send(msg);
+  }
 }
 
 function addLog(text) {
@@ -157,7 +183,10 @@ function createNest(owner, name, x, y, w, h, pixels) {
     id,
     owner: owner || 'ななし',
     name: name || `${ELEM_NAMES[stats.element]}の生き物`,
-    x, y, w, h,
+    x,
+    y,
+    w,
+    h,
     pixels,
     element: stats.element,
     role: stats.role,
@@ -170,7 +199,6 @@ function createNest(owner, name, x, y, w, h, pixels) {
   };
   nests.set(id, nest);
 
-  // キャンバス背景にも焼き込む
   for (let py = 0; py < h; py++) {
     for (let px = 0; px < w; px++) {
       const c = pixels[py * w + px];
@@ -188,7 +216,6 @@ function createNest(owner, name, x, y, w, h, pixels) {
   return nest;
 }
 
-// 初期野生データ
 function seedWild() {
   const samples = [
     { name: '炎スライム', color: '#ff4d4f', x: 18, y: 18 },
@@ -196,8 +223,9 @@ function seedWild() {
     { name: '草リーフ', color: '#52c41a', x: 24, y: 56 },
     { name: '雷ピコ', color: '#fadb14', x: 86, y: 54 }
   ];
-  samples.forEach(s => {
-    const w = 6, h = 6;
+  samples.forEach((s) => {
+    const w = 6;
+    const h = 6;
     const pixels = new Array(w * h).fill(null);
     for (let y = 1; y < 5; y++) {
       for (let x = 1; x < 5; x++) pixels[y * w + x] = s.color;
@@ -207,24 +235,11 @@ function seedWild() {
     createNest('野生', s.name, s.x, s.y, w, h, pixels);
   });
 }
+
+// wss 初期化後に初期データを生成
 seedWild();
 
-const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('Pixel Eco WebSocket Server is running!');
-});
-
-const wss = new WebSocketServer({ server });
-
-function broadcast(data) {
-  const msg = JSON.stringify(data);
-  for (const client of wss.clients) {
-    if (client.readyState === 1) client.send(msg);
-  }
-}
-
 wss.on('connection', (ws) => {
-  // 初期同期
   ws.send(JSON.stringify({
     type: 'init',
     gridW: GRID_W,
@@ -272,7 +287,6 @@ let stateBroadcastCounter = 0;
 setInterval(() => {
   const dt = 0.05;
 
-  // 巣のスポーン
   for (const nest of nests.values()) {
     nest.spawnTimer -= dt;
     if (nest.spawnTimer <= 0) {
@@ -285,7 +299,6 @@ setInterval(() => {
 
   const unitList = Array.from(units.values());
 
-  // 移動と壁反射
   for (const u of unitList) {
     if (u.attackCooldown > 0) u.attackCooldown -= dt;
     if (Math.random() < 0.04) {
@@ -301,7 +314,6 @@ setInterval(() => {
     if (u.y > GRID_H - 2) { u.y = GRID_H - 2; u.vy = -Math.abs(u.vy); }
   }
 
-  // ユニット同士のバトル
   for (let i = 0; i < unitList.length; i++) {
     for (let j = i + 1; j < unitList.length; j++) {
       const a = unitList[i];
@@ -356,7 +368,6 @@ setInterval(() => {
     }
   }
 
-  // 敵の巣への攻撃
   for (const u of units.values()) {
     if (u.attackCooldown > 0) continue;
     for (const nest of nests.values()) {
@@ -381,12 +392,27 @@ setInterval(() => {
     stateBroadcastCounter = 0;
     broadcast({
       type: 'state',
-      units: Array.from(units.values()).map(u => ({
-        id: u.id, nestId: u.nestId, owner: u.owner, name: u.name,
-        element: u.element, x: u.x, y: u.y, hp: u.hp, maxHp: u.maxHp,
-        w: u.w, h: u.h, pixels: u.pixels, wins: u.wins, isBoss: u.isBoss
+      units: Array.from(units.values()).map((u) => ({
+        id: u.id,
+        nestId: u.nestId,
+        owner: u.owner,
+        name: u.name,
+        element: u.element,
+        x: u.x,
+        y: u.y,
+        hp: u.hp,
+        maxHp: u.maxHp,
+        w: u.w,
+        h: u.h,
+        pixels: u.pixels,
+        wins: u.wins,
+        isBoss: u.isBoss
       })),
-      nests: Array.from(nests.values()).map(n => ({ id: n.id, nestHp: n.nestHp, maxNestHp: n.maxNestHp })),
+      nests: Array.from(nests.values()).map((n) => ({
+        id: n.id,
+        nestHp: n.nestHp,
+        maxNestHp: n.maxNestHp
+      })),
       rankings: Array.from(rankings.values()).sort((a, b) => b.wins - a.wins).slice(0, 10)
     });
   }
