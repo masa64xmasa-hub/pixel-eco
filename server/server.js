@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
+const V = require('./village');
 
 const PORT = process.env.PORT || 3000;
 const LIMIT = 1000000;          // 座標の上限（実質無限）
@@ -13,6 +14,11 @@ const MAX_DOTS_PER_SEC = 20000;  // 1接続あたりの描画量制限
 const pixels = new Map();       // "x,y" -> color
 const players = new Map();      // ws -> player
 let nextId = 1;
+
+const villages = new Map();     // 種id -> 村
+const wallOwners = new Map();   // 城壁のドット "x,y" -> Set(持ち主)
+const wallDamage = new Map();   // "x,y" -> 受けたダメージ
+let dirty = true, villageMsg = '';
 
 const isColor = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
 const isCoord = v => Number.isFinite(v) && Math.abs(v) <= LIMIT;
@@ -31,6 +37,54 @@ function cleanSprite(s, max = MAX_SPRITE) {
 const species = new Map();    // id -> 種（巣を含む）
 const creatures = new Map();  // id -> 生き物
 
+// --- 村と城壁 ---
+// 自分の村の城壁は通れる（持ち主と、その生き物）
+const solidFor = owner => (x, y) => {
+  const k = x + ',' + y;
+  return pixels.has(k) && !wallOwners.get(k)?.has(owner);
+};
+const locked = (k, owner) => wallOwners.has(k) && !wallOwners.get(k).has(owner);
+
+function publicVillages() {
+  return [...villages].map(([id, v]) => {
+    const s = species.get(id);
+    return { id, owner: s.owner, level: V.tier(s.prosper || 0), prosper: Math.floor(s.prosper || 0), walls: [...v.walls] };
+  });
+}
+
+function updateVillages() {
+  if (dirty) {
+    dirty = false;
+    const before = new Set(villages.keys());
+    villages.clear(); wallOwners.clear();
+    for (const s of species.values()) {
+      if (s.nest <= 0) continue;
+      const v = V.findVillage(pixels, s.x, s.y);
+      if (!v) continue;
+      villages.set(s.id, v);
+      for (const k of v.walls) {
+        if (!wallOwners.has(k)) wallOwners.set(k, new Set());
+        wallOwners.get(k).add(s.owner);
+      }
+      if (!before.has(s.id)) news(`「${s.title}」が城壁に囲まれ、村になった！`);
+    }
+    for (const id of before) if (!villages.has(id) && species.has(id)) news(`「${species.get(id).title}」の村の囲いが破れた！`);
+  }
+  const msg = JSON.stringify(publicVillages());
+  if (msg !== villageMsg) { villageMsg = msg; broadcast({ type: 'villages', list: JSON.parse(msg) }); }
+}
+setInterval(updateVillages, 1000);
+
+// 敵の生き物が壁をかじる。村の段階が高いほど壊れにくい
+function damageWall(k, atk) {
+  let level = 0;
+  for (const [id, v] of villages) if (v.walls.has(k)) level = Math.max(level, V.tier(species.get(id)?.prosper || 0));
+  const d = (wallDamage.get(k) || 0) + atk;
+  if (d < 30 + level * 20) return wallDamage.set(k, d);
+  wallDamage.delete(k); pixels.delete(k); wallOwners.delete(k); dirty = true;
+  broadcast({ type: 'draw', pts: [k.split(',').map(Number)], color: null });
+}
+
 // --- アカウント ---
 const accounts = new Map();   // 名前 -> { id, name, salt, hash, kills, broken, sprite }
 const byId = new Map();
@@ -41,8 +95,10 @@ setInterval(() => attempts.clear(), 60000);
 const hashPass = (pass, salt) => new Promise((ok, ng) =>
   crypto.scrypt(pass, salt, 32, (e, key) => e ? ng(e) : ok(key)));
 
+const tokenHash = t => crypto.createHash('sha256').update(String(t)).digest('hex');
+
 async function authenticate(ws, m) {
-  if (m.mode === 'token') return sessions.get(m.token) || '再ログインしてください。';
+  if (m.mode === 'token') return sessions.get(tokenHash(m.token)) || '再ログインしてください。';
   const n = (attempts.get(ws.ip) || 0) + 1;
   attempts.set(ws.ip, n);
   if (n > 10) return '試行回数が多すぎます。1分ほど待ってください。';
@@ -78,13 +134,18 @@ async function login(ws, m) {
     other.close();
   }
   const token = m.mode === 'token' ? m.token : crypto.randomBytes(24).toString('hex');
-  sessions.set(token, a);
+  if (m.mode !== 'token') {
+    a.tokens = [...(a.tokens || []), tokenHash(token)].slice(-5);
+    sessions.clear(); for (const b of accounts.values()) for (const h of b.tokens || []) sessions.set(h, b);
+    saveAccounts();
+  }
   const p = { owner: a.id, rally: 0, id: nextId++, name: a.name, x: m.x, y: m.y, sprite };
   ws.send(JSON.stringify({
     type: 'welcome', token, name: a.name, sprite, owner: a.id,
     species: [...species.values()].map(publicSpecies),
     pixels: Array.from(pixels, ([k, c]) => [...k.split(',').map(Number), c]),
-    players: Array.from(players.values())
+    players: Array.from(players.values()),
+    villages: publicVillages()
   }));
   players.set(ws, p);
   broadcast({ type: 'join', player: p }, ws);
@@ -93,7 +154,7 @@ async function login(ws, m) {
 function ranking() {
   const rows = new Map([...accounts.values()].map(a => [a.id, { name: a.name, kills: a.kills, broken: a.broken, pop: 0, level: 0 }]));
   for (const c of creatures.values()) if (rows.has(c.s.owner)) rows.get(c.s.owner).pop++;
-  for (const s of species.values()) if (s.nest > 0 && rows.has(s.owner)) rows.get(s.owner).level += s.level;
+  for (const s of species.values()) if (s.nest > 0 && rows.has(s.owner)) rows.get(s.owner).level += s.level + (villages.has(s.id) ? V.tier(s.prosper || 0) : 0);
   return [...rows.values()]
     .map(r => ({ ...r, score: r.kills + r.broken * 20 + r.pop * 2 + r.level * 5 }))
     .filter(r => r.score > 0).sort((a, b) => b.score - a.score).slice(0, 10);
@@ -105,6 +166,7 @@ function deleteSpecies(p, m) {
   if (!s || s.owner !== p.owner) return;
   for (const c of creatures.values()) if (c.s === s) creatures.delete(c.id);
   species.delete(s.id);
+  dirty = true;
   broadcast({ type: 'extinct', id: s.id });
   news(`${s.name} の「${s.title}」が姿を消した。`);
 }
@@ -172,8 +234,9 @@ function eraseSource(sprite, center) {
   const erased = [];
   sprite.data.forEach((c, i) => {
     const x = x0 + i % sprite.w, y = y0 + Math.floor(i / sprite.w), key = x + ',' + y;
-    if (c && pixels.get(key) === c) { pixels.delete(key); erased.push([x, y]); }
+    if (c && pixels.get(key) === c && !locked(key, center.owner)) { pixels.delete(key); erased.push([x, y]); }
   });
+  if (erased.length) dirty = true;
   for (let i = 0; i < erased.length; i += 200)
     broadcast({ type: 'draw', pts: erased.slice(i, i + 200), color: null });
 }
@@ -183,15 +246,22 @@ function createNest(p, m) {
   if (!sprite || !isCoord(m.x) || !isCoord(m.y) || !sprite.data.some(c => c)) return;
   const mine = [...species.values()].filter(s => s.owner === p.owner).length;
   if (mine >= MAX_NESTS || species.size >= MAX_SPECIES) return 'これ以上は巣を作れません（1人3種まで）。';
+  const spot = Math.floor(m.x) + ',' + Math.floor(m.y);
+  for (const [id, v] of villages) {
+    const owner = species.get(id)?.owner;
+    if (owner !== p.owner && v.inside.has(spot) && ![...villages].some(([i, w]) => species.get(i)?.owner === p.owner && w.inside.has(spot)))
+      return '他の人の村の中には巣を作れません。';
+  }
   const nestSprite = m.nestSprite ? cleanSprite(m.nestSprite, 40) : null;
   const type = pick(TYPES, m.kind, 'tough'), t = TYPES[type], base = stats(sprite);
   const st = { hp: Math.round(base.hp * t.hp), atk: base.atk * t.atk, speed: base.speed * t.speed };
   const s = { id: nextId++, title: cleanTitle(m.title), nestSprite, type,
     temper: pick(TEMPERS, m.temper, 'normal'), range: pick(RANGES, m.range, 'normal'), owner: p.owner, name: p.name, x: m.x, y: m.y, sprite, st,
-    nest: st.hp * 4, nestMax: st.hp * 4, level: 1, growth: 0, birth: 10, grain: 0 };
+    nest: st.hp * 4, nestMax: st.hp * 4, level: 1, growth: 0, birth: 10, grain: 0, prosper: 0 };
   species.set(s.id, s);
-  eraseSource(sprite, m.bodyAt);
-  eraseSource(nestSprite, m.nestAt);
+  eraseSource(sprite, m.bodyAt && { ...m.bodyAt, owner: p.owner });
+  eraseSource(nestSprite, m.nestAt && { ...m.nestAt, owner: p.owner });
+  dirty = true;
   spawn(s); spawn(s); spawn(s);
   broadcast({ type: 'species', species: publicSpecies(s) });
   news(`${p.name} の新しい種「${s.title}」が生まれた！`);
@@ -211,16 +281,30 @@ function tick(dt) {
   for (const s of species.values()) {
     if (s.nest <= 0) continue;
     s.grain -= dt; s.birth -= dt;
+    const village = villages.get(s.id), rank = village ? V.tier(s.prosper || 0) : 0;
+    let residents = 0;
+    for (const c of creatures.values()) if (c.s === s) residents++;
+    if (village) {
+      // 住民がいるほど繁栄し、巣が少しずつ直る
+      const before = V.tier(s.prosper || 0);
+      s.prosper = (s.prosper || 0) + dt * Math.min(residents, 15) * 0.15;
+      if (V.tier(s.prosper) > before) news(`「${s.title}」の村が${V.TIER_NAMES[V.tier(s.prosper) - 1]}に発展した！`);
+      s.nest = Math.min(s.nestMax, s.nest + dt * rank * 2);
+    }
     if (s.grain <= 0 && food.length < 400) {
-      s.grain = 2.5;
-      const a = Math.random() * Math.PI * 2, r = 8 + Math.random() * (RANGES[s.range] - 5);
-      food.push({ x: s.x + Math.cos(a) * r, y: s.y + Math.sin(a) * r });
+      s.grain = village ? 2.5 / (1 + rank * 0.3) : 2.5;
+      if (village) {   // 村では内側の畑にエサが実る
+        const [x, y] = village.cells[Math.floor(Math.random() * village.cells.length)];
+        food.push({ x: x + 0.5, y: y + 0.5 });
+      } else {
+        const a = Math.random() * Math.PI * 2, r = 8 + Math.random() * (RANGES[s.range] - 5);
+        const spot = { x: s.x + Math.cos(a) * r, y: s.y + Math.sin(a) * r };
+        if (!pixels.has(Math.floor(spot.x) + ',' + Math.floor(spot.y))) food.push(spot);
+      }
     }
     if (s.birth <= 0) {
-      s.birth = TYPES[s.type].birth;
-      let pop = 0;
-      for (const c of creatures.values()) if (c.s === s) pop++;
-      if (pop < 2 + s.level + TYPES[s.type].pop) spawn(s);
+      s.birth = TYPES[s.type].birth * (village ? 1 - rank * 0.08 : 1);
+      if (residents < 2 + s.level + TYPES[s.type].pop + rank * 2) spawn(s);
     }
   }
 
@@ -228,7 +312,9 @@ function tick(dt) {
   for (const p of players.values()) if (p.rally > now) rallies.set(p.owner, p);
 
   for (const c of creatures.values()) {
-    c.hp -= dt * 0.8; // 空腹
+    const atHome = villages.get(c.s.id)?.inside.has(Math.floor(c.x) + ',' + Math.floor(c.y));
+    c.hp -= dt * (atHome ? 0.4 : 0.8); // 空腹（自分の村の中では半分）
+    const solid = solidFor(c.s.owner);
     c.cool -= dt; c.turn -= dt;
     if (c.hp <= 0) { creatures.delete(c.id); continue; }
 
@@ -237,7 +323,7 @@ function tick(dt) {
     let enemy = null, nest = null, meal = null, best = TEMPERS[temper];
     for (const o of creatures.values()) {
       const d = dist(c, o);
-      if (o.s.owner !== c.s.owner && d < best) { enemy = o; best = d; }
+      if (o.s.owner !== c.s.owner && d < best && V.canSee(solid, c, o)) { enemy = o; best = d; }
     }
     // おだやか・おくびょうは、集合中でなければ巣を襲わない
     if (!enemy && (leader || temper === 'normal' || temper === 'aggressive')) for (const s of species.values()) {
@@ -245,13 +331,13 @@ function tick(dt) {
     }
     if (!enemy && !nest) {
       best = 25;
-      for (const f of food) { const d = dist(c, f); if (d < best) { meal = f; best = d; } }
+      for (const f of food) { const d = dist(c, f); if (d < best && V.canSee(solid, c, f)) { meal = f; best = d; } }
     }
 
     let target = enemy || nest || meal;
     if (leader && dist(c, leader) > 6) target = leader;
     else if (temper === 'timid' && enemy) target = { x: c.x * 2 - enemy.x, y: c.y * 2 - enemy.y }; // 逃げる
-    else if (!enemy && c.s.nest > 0 && dist(c, c.s) > (nest ? range + 35 : range)) target = c.s;
+    else if (!enemy && c.s.nest > 0 && (dist(c, c.s) > (nest ? range + 35 : range) || (!nest && !meal && villages.has(c.s.id) && !atHome))) target = c.s;
 
     if (target) {
       const d = dist(c, target) || 1;
@@ -260,20 +346,30 @@ function tick(dt) {
       const a = Math.random() * Math.PI * 2;
       c.vx = Math.cos(a); c.vy = Math.sin(a); c.turn = 1 + Math.random() * 2;
     }
+    const atk = c.s.st.atk * (1 + (c.level - 1) * 0.25);
     if (!target || dist(c, target) > 1.5) {
-      c.x += c.vx * c.s.st.speed * dt;
-      c.y += c.vy * c.s.st.speed * dt;
+      // 村の中にいて戦いも集合もないときは、城壁の内側で暮らす
+      const stay = atHome && !enemy && !nest && !leader;
+      const next = V.move(stay ? (x, y) => pixels.has(x + ',' + y) : solid, c, c.vx * c.s.st.speed * dt, c.vy * c.s.st.speed * dt);
+      c.x = next.x; c.y = next.y;
+      if (next.blocked.length) {
+        if (!target) c.turn = 0;
+        // こうげき的な生き物と集合中の生き物は、道をふさぐ壁をかじる
+        else if ((temper === 'aggressive' || leader) && c.cool <= 0) {
+          c.cool = 1;
+          if (pixels.has(next.blocked[0])) damageWall(next.blocked[0], atk);
+        }
+      }
     }
 
-    const atk = c.s.st.atk * (1 + (c.level - 1) * 0.25);
-    if (enemy && c.cool <= 0 && dist(c, enemy) < 4) {
+    if (enemy && c.cool <= 0 && dist(c, enemy) < 4 && V.canSee(solid, c, enemy)) {
       enemy.hp -= atk; c.cool = 0.8;
       if (enemy.hp <= 0) { creatures.delete(enemy.id); score(c.s.owner, 'kills'); gainXp(c, 3); c.hp = Math.min(c.max, c.hp + 25); }
-    } else if (nest && c.cool <= 0 && dist(c, nest) < 5) {
+    } else if (nest && c.cool <= 0 && dist(c, nest) < 5 && V.canSee(solid, c, nest)) {
       nest.nest -= atk; c.cool = 1;
-      if (nest.nest <= 0) { score(c.s.owner, 'broken'); news(`${c.s.title} が ${nest.title} の巣を壊した！`); }
+      if (nest.nest <= 0) { dirty = true; score(c.s.owner, 'broken'); news(`${c.s.title} が ${nest.title} の巣を壊した！`); }
     }
-    const i = food.findIndex(f => dist(c, f) < 2.5);
+    const i = food.findIndex(f => dist(c, f) < 2.5 && V.canSee(solid, c, f));
     if (i >= 0) {
       food.splice(i, 1);
       c.hp = Math.min(c.max, c.hp + 25);
@@ -290,6 +386,7 @@ function tick(dt) {
   for (const s of species.values()) {
     if (s.nest > 0 || [...creatures.values()].some(c => c.s === s)) continue;
     species.delete(s.id);
+    dirty = true;
     broadcast({ type: 'extinct', id: s.id });
     news(`${s.name} の「${s.title}」が絶滅した…`);
   }
@@ -361,7 +458,7 @@ const saveWorld = () => {
 
 async function loadAll() {
   const [list, world, dots] = await Promise.all(['accounts', 'world', 'pixels'].map(loadKey));
-  for (const a of list || []) { accounts.set(a.name, a); byId.set(a.id, a); nextId = Math.max(nextId, a.id + 1); }
+  for (const a of list || []) { accounts.set(a.name, a); byId.set(a.id, a); nextId = Math.max(nextId, a.id + 1); for (const h of a.tokens || []) sessions.set(h, a); }
   if (world) {
     nextId = Math.max(nextId, world.nextId);
     for (const s of world.species) species.set(s.id, s);
@@ -402,7 +499,7 @@ function handle(ws, m) {
 
   if (m.type === 'nest') {
     const error = createNest(p, m);
-    if (error) ws.send(JSON.stringify({ type: 'news', text: error }));
+    ws.send(JSON.stringify(error ? { type: 'news', text: error } : { type: 'nestOk' }));
   } else if (m.type === 'edit') {
     editSpecies(p, m);
   } else if (m.type === 'rally') {
@@ -414,6 +511,8 @@ function handle(ws, m) {
     deleteSpecies(p, m);
   } else if (m.type === 'logout') {
     for (const [t, a] of sessions) if (a.id === p.owner) sessions.delete(t);
+    const a = byId.get(p.owner);
+    if (a) { a.tokens = []; saveAccounts(); }
   } else if (m.type === 'sprite') {
     const sprite = cleanSprite(m.sprite);
     if (!sprite) return;
@@ -433,9 +532,14 @@ function handle(ws, m) {
     for (const pt of m.pts) {
       if (!Array.isArray(pt) || !isCell(pt[0]) || !isCell(pt[1])) continue;
       const key = pt[0] + ',' + pt[1];
+      if (locked(key, p.owner)) {   // 他人の城壁は消せない・塗れない
+        ws.send(JSON.stringify({ type: 'draw', pts: [[pt[0], pt[1]]], color: pixels.get(key) || null }));
+        continue;
+      }
       if (m.color === null) pixels.delete(key);
       else if (pixels.has(key) || pixels.size < MAX_PIXELS) pixels.set(key, m.color);
       else continue;
+      wallDamage.delete(key); dirty = true;
       applied.push([pt[0], pt[1]]);
     }
     if (applied.length) broadcast({ type: 'draw', pts: applied, color: m.color }, ws);
@@ -478,7 +582,7 @@ loadAll().then(() => {
 }).catch(e => { console.error('読み込みに失敗:', e.message); process.exit(1); });
 
 // 再デプロイやスリープの直前に保存する
-process.once('SIGTERM', async () => {
+for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, async () => {
   saveAccounts();
   await saveWorld();
   process.exit(0);
