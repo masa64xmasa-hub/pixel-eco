@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Pixel Eco</title>
+<style>
+  :root { --ink:#1d2433; --paper:#fbfcfe; --line:#d5dbe7; --accent:#2f5bea; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; overflow:hidden; background:var(--paper); color:var(--ink);
+    font-family:"Hiragino Maru Gothic ProN","Yu Gothic UI",system-ui,sans-serif; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; touch-action:none; cursor:crosshair; }
+  .panel { position:fixed; display:flex; align-items:center; gap:6px; padding:8px; background:#fff;
+    border:2px solid var(--ink); border-radius:10px; box-shadow:3px 3px 0 rgba(29,36,51,.2); }
+  #top { top:calc(10px + env(safe-area-inset-top)); left:10px; }
+  #info { top:calc(10px + env(safe-area-inset-top)); right:10px; font-size:12px; flex-direction:column; align-items:flex-end; gap:2px; }
+  #tools { bottom:calc(10px + env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%);
+    flex-wrap:wrap; justify-content:center; width:max-content; max-width:calc(100% - 20px); }
+  #hint { position:fixed; top:calc(70px + env(safe-area-inset-top)); left:10px; right:10px; text-align:center;
+    font-size:12px; pointer-events:none; text-shadow:0 0 4px #fff,0 0 4px #fff; }
+  button,input { font:inherit; font-size:13px; border:1px solid var(--line); border-radius:6px; background:#fff; color:var(--ink); padding:6px 10px; }
+  button { cursor:pointer; }
+  button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+  :focus-visible { outline:3px solid var(--accent); outline-offset:1px; }
+  #name { width:110px; }
+  .sw { width:26px; height:26px; padding:0; }
+  .sw.on { border:3px solid var(--ink); transform:scale(1.15); }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<div class="panel" id="top"><input id="name" maxlength="12" placeholder="なまえ" aria-label="なまえ"></div>
+<div class="panel" id="info"><span id="status">ひとりで遊び中</span><span id="pos"></span></div>
+<div id="hint"></div>
+<div class="panel" id="tools">
+  <button data-mode="move">移動</button>
+  <button data-mode="draw" class="on">描く</button>
+  <button data-mode="erase">消す</button>
+  <button data-mode="avatar">自分の姿にする</button>
+  <button data-mode="nest">巣を作る</button>
+  <button id="rally">集合</button>
+  <span id="palette"></span>
+  <button id="zoomOut" aria-label="縮小">−</button>
+  <button id="zoomIn" aria-label="拡大">＋</button>
+</div>
+
+<script>
+(() => {
+  // サーバーを別の場所に置く場合のみ 'wss://xxx.onrender.com' を指定
+  const SERVER_URL = '';
+  const CHUNK = 64, SPEED = 30, MAX_SPRITE = 24, LIMIT = 1000000;
+  const COLORS = ['#1d2433','#ef4444','#f97316','#eab308','#22c55e','#3b82f6','#8b5cf6','#ec4899'];
+
+  const $ = id => document.getElementById(id);
+  const view = $('view'), ctx = view.getContext('2d');
+  const pixels = new Map();   // "x,y" -> color
+  const chunks = new Map();   // "cx,cy" -> canvas
+  const others = new Map();   // id -> player
+  const species = new Map();  // id -> 種
+  let creatures = new Map(), food = [], owner = 0;
+  let key = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  try { key = localStorage.getItem('pe-key') || key; localStorage.setItem('pe-key', key); } catch {}
+
+  const rand = () => Math.floor(Math.random() * 301) - 150;
+  const me = { name: 'プレイヤー', x: rand(), y: rand(), sprite: defaultSprite() };
+  try { me.name = localStorage.getItem('pe-name') || me.name; } catch {}
+  $('name').value = me.name;
+
+  let mode = 'draw', color = COLORS[0], cell = 8, ws = null, retry = 1000;
+  let pointer = null, last = null, start = null;
+  const keys = new Set();
+
+  function defaultSprite() {
+    const c = COLORS[1 + Math.floor(Math.random() * 7)];
+    const rows = ['.cccc.','cccccc','ckcckc','cccccc','cccccc','.c..c.'];
+    return { w: 6, h: 6, data: [...rows.join('')].map(ch => ch === 'c' ? c : ch === 'k' ? '#1d2433' : null) };
+  }
+  function makeImage(s) {
+    const c = document.createElement('canvas');
+    c.width = s.w; c.height = s.h;
+    const g = c.getContext('2d');
+    s.data.forEach((col, i) => { if (col) { g.fillStyle = col; g.fillRect(i % s.w, Math.floor(i / s.w), 1, 1); } });
+    return c;
+  }
+  me.img = makeImage(me.sprite);
+  const addSpecies = s => species.set(s.id, { ...s, img: makeImage(s.sprite), hp: 0, max: 1, level: 1 });
+
+  // --- ピクセル ---
+  function setPixel(x, y, col) {
+    const cx = Math.floor(x / CHUNK), cy = Math.floor(y / CHUNK), ck = cx + ',' + cy;
+    if (col) pixels.set(x + ',' + y, col); else pixels.delete(x + ',' + y);
+    let c = chunks.get(ck);
+    if (!c) {
+      if (!col) return;
+      c = document.createElement('canvas');
+      c.width = c.height = CHUNK;
+      chunks.set(ck, c);
+    }
+    const g = c.getContext('2d');
+    const lx = x - cx * CHUNK, ly = y - cy * CHUNK;
+    if (col) { g.fillStyle = col; g.fillRect(lx, ly, 1, 1); }
+    else g.clearRect(lx, ly, 1, 1);
+  }
+
+  // 2点間を線で補間して描く
+  function stroke(a, b) {
+    const n = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y), 1);
+    const col = mode === 'erase' ? null : color;
+    let pts = [];
+    for (let i = 0; i <= n; i++) {
+      const x = Math.round(a.x + (b.x - a.x) * i / n), y = Math.round(a.y + (b.y - a.y) * i / n);
+      setPixel(x, y, col);
+      pts.push([x, y]);
+      if (pts.length === 200 || i === n) { send({ type: 'draw', pts, color: col }); pts = []; }
+    }
+  }
+
+  // --- 通信 ---
+  function send(m) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); }
+  function addPlayer(p) { others.set(p.id, { ...p, tx: p.x, ty: p.y, img: makeImage(p.sprite) }); }
+
+  function connect() {
+    const url = SERVER_URL || (location.host ? (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host : '');
+    if (!url) return;
+    ws = new WebSocket(url);
+    ws.onopen = () => {
+      retry = 1000;
+      send({ type: 'hello', key, name: me.name, x: me.x, y: me.y, sprite: me.sprite });
+    };
+    ws.onmessage = e => {
+      const m = JSON.parse(e.data);
+      if (m.type === 'welcome') {
+        pixels.clear(); chunks.clear(); others.clear();
+        m.pixels.forEach(([x, y, c]) => setPixel(x, y, c));
+        m.players.forEach(addPlayer);
+        owner = m.owner; species.clear(); creatures.clear();
+        m.species.forEach(addSpecies);
+        $('status').textContent = 'オンライン';
+      }
+      else if (m.type === 'species') addSpecies(m.species);
+      else if (m.type === 'extinct') species.delete(m.id);
+      else if (m.type === 'news') say(m.text);
+      else if (m.type === 'world') {
+        m.species.forEach(([id, hp, max, level]) => Object.assign(species.get(id) || {}, { hp, max, level }));
+        creatures = new Map(m.creatures.map(([id, sid, x, y, hp, level]) => {
+          const old = creatures.get(id);
+          return [id, { sid, tx: x, ty: y, x: old ? old.x : x, y: old ? old.y : y, hp, level }];
+        }));
+        food = m.food;
+      }
+      else if (m.type === 'join') addPlayer(m.player);
+      else if (m.type === 'leave') others.delete(m.id);
+      else if (m.type === 'draw') m.pts.forEach(([x, y]) => setPixel(x, y, m.color));
+      else {
+        const p = others.get(m.id);
+        if (!p) return;
+        if (m.type === 'move') { p.tx = m.x; p.ty = m.y; }
+        if (m.type === 'name') p.name = m.name;
+        if (m.type === 'sprite') { p.sprite = m.sprite; p.img = makeImage(m.sprite); }
+      }
+    };
+    ws.onclose = () => {
+      others.clear();
+      $('status').textContent = '再接続中…';
+      setTimeout(connect, retry);
+      retry = Math.min(retry * 2, 15000);
+    };
+  }
+
+  // --- 操作 ---
+  const toWorld = e => ({
+    x: Math.floor(me.x + (e.clientX - innerWidth / 2) / cell),
+    y: Math.floor(me.y + (e.clientY - innerHeight / 2) / cell)
+  });
+
+  view.onpointerdown = e => {
+    if (pointer || e.button > 0) return;
+    document.activeElement.blur();
+    view.setPointerCapture(e.pointerId);
+    pointer = { id: e.pointerId, clientX: e.clientX, clientY: e.clientY };
+    last = start = toWorld(e);
+    if (mode === 'draw' || mode === 'erase') stroke(last, last);
+  };
+  view.onpointermove = e => {
+    if (!pointer || e.pointerId !== pointer.id) return;
+    pointer.clientX = e.clientX; pointer.clientY = e.clientY;
+    const p = toWorld(e);
+    if (mode === 'draw' || mode === 'erase') stroke(last, p);
+    last = p;
+  };
+  view.onpointerup = view.onpointercancel = e => {
+    if (!pointer || e.pointerId !== pointer.id) return;
+    if ((mode === 'avatar' || mode === 'nest') && e.type === 'pointerup') capture(start, toWorld(e));
+    pointer = null;
+  };
+
+  // 囲んだ絵を自分の姿、または巣にする
+  function capture(a, b) {
+    const found = [];
+    for (let y = Math.min(a.y, b.y); y <= Math.max(a.y, b.y); y++)
+      for (let x = Math.min(a.x, b.x); x <= Math.max(a.x, b.x); x++) {
+        const c = pixels.get(x + ',' + y);
+        if (c) found.push([x, y, c]);
+        if (found.length > MAX_SPRITE * MAX_SPRITE) return say('大きすぎます。24×24以内で囲んでください。');
+      }
+    if (found.length < 3) return say('3ドット以上の絵を囲んでください。');
+    const xs = found.map(f => f[0]), ys = found.map(f => f[1]);
+    const x0 = Math.min(...xs), y0 = Math.min(...ys);
+    const w = Math.max(...xs) - x0 + 1, h = Math.max(...ys) - y0 + 1;
+    if (w > MAX_SPRITE || h > MAX_SPRITE) return say('大きすぎます。24×24以内で囲んでください。');
+    const data = new Array(w * h).fill(null);
+    found.forEach(([x, y, c]) => data[(y - y0) * w + x - x0] = c);
+    if (mode === 'nest') {
+      if (!ws || ws.readyState !== 1) return say('巣を作るにはサーバーへの接続が必要です。');
+      send({ type: 'nest', x: x0 + w / 2, y: y0 + h / 2, sprite: { w, h, data } });
+      return setMode('move');
+    }
+    me.sprite = { w, h, data };
+    me.img = makeImage(me.sprite);
+    send({ type: 'sprite', sprite: me.sprite });
+    setMode('move');
+    say('姿が変わりました。');
+  }
+
+  const HINTS = {
+    move: '画面を長押しした方向へ進みます（WASD・矢印キーでも移動）',
+    draw: 'ドラッグして描きます。移動は WASD・矢印キーか「移動」で',
+    erase: 'ドラッグして消します',
+    avatar: '自分の姿にしたい絵をドラッグで囲んでください（24×24まで）',
+    nest: '生き物にしたい絵を囲むと、その場所に巣ができます（24×24まで）'
+  };
+  let hintTimer;
+  function say(text) {
+    $('hint').textContent = text;
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(() => $('hint').textContent = HINTS[mode], 2500);
+  }
+  function setMode(m) {
+    mode = m;
+    clearTimeout(hintTimer);
+    $('hint').textContent = HINTS[m];
+    document.querySelectorAll('[data-mode]').forEach(b => b.classList.toggle('on', b.dataset.mode === m));
+  }
+  document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+
+  COLORS.forEach((c, i) => {
+    const b = document.createElement('button');
+    b.className = 'sw' + (i ? '' : ' on');
+    b.style.background = c;
+    b.setAttribute('aria-label', '色' + (i + 1));
+    b.onclick = () => {
+      color = c;
+      document.querySelectorAll('.sw').forEach(s => s.classList.toggle('on', s === b));
+      setMode('draw');
+    };
+    $('palette').append(b, ' ');
+  });
+
+  $('rally').onclick = () => { send({ type: 'rally' }); say('10秒間、自分の生き物がついてきます。'); };
+
+  const zoom = d => cell = Math.max(4, Math.min(24, cell + d));
+  $('zoomIn').onclick = () => zoom(2);
+  $('zoomOut').onclick = () => zoom(-2);
+  view.addEventListener('wheel', e => zoom(e.deltaY < 0 ? 1 : -1), { passive: true });
+
+  $('name').onchange = e => {
+    me.name = e.target.value.trim() || 'プレイヤー';
+    try { localStorage.setItem('pe-name', me.name); } catch {}
+    send({ type: 'name', name: me.name });
+  };
+  addEventListener('keydown', e => {
+    if (e.target.tagName === 'INPUT' || e.ctrlKey || e.metaKey) return;
+    if (e.code.startsWith('Arrow')) e.preventDefault();
+    keys.add(e.code);
+  });
+  addEventListener('keyup', e => keys.delete(e.code));
+  addEventListener('blur', () => keys.clear());
+
+  // --- ループ ---
+  let prev = performance.now(), sent = 0, dpr = 1;
+  function resize() {
+    dpr = devicePixelRatio || 1;
+    view.width = innerWidth * dpr; view.height = innerHeight * dpr;
+  }
+  addEventListener('resize', resize);
+
+  function update(dt, now) {
+    const has = (...k) => k.some(c => keys.has(c));
+    let dx = has('KeyD','ArrowRight') - has('KeyA','ArrowLeft');
+    let dy = has('KeyS','ArrowDown') - has('KeyW','ArrowUp');
+    if (mode === 'move' && pointer) {
+      const px = (pointer.clientX - innerWidth / 2) / cell, py = (pointer.clientY - innerHeight / 2) / cell;
+      if (Math.hypot(px, py) > 1) { dx = px; dy = py; }
+    }
+    const len = Math.hypot(dx, dy);
+    if (len) {
+      const clamp = v => Math.max(-LIMIT, Math.min(LIMIT, v));
+      me.x = clamp(me.x + dx / len * SPEED * dt);
+      me.y = clamp(me.y + dy / len * SPEED * dt);
+      // 描きながら移動した場合も線をつなぐ
+      if (pointer && (mode === 'draw' || mode === 'erase')) {
+        const p = toWorld(pointer);
+        if (p.x !== last.x || p.y !== last.y) { stroke(last, p); last = p; }
+      }
+    }
+    if (now - sent > 66 && (me.x !== me.sx || me.y !== me.sy)) {
+      send({ type: 'move', x: me.x, y: me.y });
+      me.sx = me.x; me.sy = me.y; sent = now;
+    }
+    for (const c of creatures.values()) {
+      const k = Math.min(1, dt * 10);
+      c.x += (c.tx - c.x) * k; c.y += (c.ty - c.y) * k;
+    }
+    for (const p of others.values()) {
+      const k = Math.min(1, dt * 12);
+      p.x += (p.tx - p.x) * k; p.y += (p.ty - p.y) * k;
+    }
+  }
+
+  function drawPlayer(p, sx, sy, isMe) {
+    const w = p.img.width * cell, h = p.img.height * cell;
+    ctx.drawImage(p.img, sx - w / 2, sy - h / 2, w, h);
+    ctx.font = 'bold 12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 3; ctx.strokeStyle = '#fff';
+    ctx.fillStyle = isMe ? '#2f5bea' : '#1d2433';
+    ctx.strokeText(p.name, sx, sy - h / 2 - 6);
+    ctx.fillText(p.name, sx, sy - h / 2 - 6);
+  }
+
+  function render() {
+    const W = innerWidth, H = innerHeight;
+    const ox = Math.round(W / 2 - me.x * cell), oy = Math.round(H / 2 - me.y * cell);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    ctx.imageSmoothingEnabled = false;
+
+    // 無限に続くドットグリッド
+    ctx.fillStyle = '#d5dbe7';
+    const gap = cell * 4;
+    for (let x = ((ox % gap) + gap) % gap; x < W; x += gap)
+      for (let y = ((oy % gap) + gap) % gap; y < H; y += gap) ctx.fillRect(x, y, 2, 2);
+
+    const size = CHUNK * cell;
+    for (let cy = Math.floor(-oy / size); cy * size + oy < H; cy++)
+      for (let cx = Math.floor(-ox / size); cx * size + ox < W; cx++) {
+        const c = chunks.get(cx + ',' + cy);
+        if (c) ctx.drawImage(c, ox + cx * size, oy + cy * size, size, size);
+      }
+
+    const bar = (x, y, w, ratio, col) => {
+      ctx.fillStyle = '#d5dbe7'; ctx.fillRect(x - w / 2, y, w, 4);
+      ctx.fillStyle = col; ctx.fillRect(x - w / 2, y, w * ratio, 4);
+    };
+    const tint = s => s.owner === owner ? '#2f5bea' : '#ef4444';
+    ctx.fillStyle = '#22c55e';
+    food.forEach(([x, y]) => ctx.fillRect(ox + x * cell, oy + y * cell, cell, cell));
+    for (const s of species.values()) {
+      if (s.hp <= 0) continue;
+      const x = ox + s.x * cell, y = oy + s.y * cell, r = Math.max(s.img.width, s.img.height) * cell * 0.75;
+      ctx.strokeStyle = tint(s); ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.stroke();
+      bar(x, y + r + 4, r * 2, s.hp / s.max, tint(s));
+      ctx.fillStyle = tint(s); ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(`${s.name}の巣 Lv${s.level}`, x, y + r + 22);
+    }
+    for (const c of creatures.values()) {
+      const s = species.get(c.sid);
+      if (!s) continue;
+      const k = cell * (0.5 + c.level * 0.12);   // レベルが上がると大きくなる
+      const w = s.img.width * k, h = s.img.height * k, x = ox + c.x * cell, y = oy + c.y * cell;
+      ctx.drawImage(s.img, x - w / 2, y - h / 2, w, h);
+      bar(x, y - h / 2 - 6, w, c.hp, tint(s));
+    }
+
+    for (const p of others.values()) {
+      const sx = ox + p.x * cell, sy = oy + p.y * cell;
+      if (sx > 0 && sx < W && sy > 0 && sy < H) drawPlayer(p, sx, sy, false);
+      else {
+        // 画面外のプレイヤーは端に名前と距離を表示
+        const tx = Math.max(50, Math.min(W - 50, sx)), ty = Math.max(90, Math.min(H - 120, sy));
+        ctx.fillStyle = '#2f5bea';
+        ctx.font = 'bold 12px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(`● ${p.name} ${Math.round(Math.hypot(p.x - me.x, p.y - me.y))}`, tx, ty);
+      }
+    }
+    drawPlayer(me, W / 2, H / 2, true);
+
+    if ((mode === 'avatar' || mode === 'nest') && pointer) {
+      const x = Math.min(start.x, last.x), y = Math.min(start.y, last.y);
+      ctx.strokeStyle = '#2f5bea'; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+      ctx.strokeRect(ox + x * cell, oy + y * cell,
+        (Math.abs(last.x - start.x) + 1) * cell, (Math.abs(last.y - start.y) + 1) * cell);
+      ctx.setLineDash([]);
+    }
+    const mine = [...species.values()].filter(s => s.owner === owner);
+    const count = [...creatures.values()].filter(c => species.get(c.sid)?.owner === owner).length;
+    $('pos').textContent = `${others.size + 1}人　種 ${mine.length}　生き物 ${count}　(${Math.round(me.x)}, ${Math.round(me.y)})`;
+  }
+
+  function loop(now) {
+    update(Math.min(0.05, (now - prev) / 1000), now);
+    prev = now;
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  resize();
+  setMode('draw');
+  connect();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
