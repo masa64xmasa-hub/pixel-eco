@@ -331,15 +331,19 @@ function tick(dt) {
       if (s.owner !== c.s.owner && s.nest > 0 && dist(c, s) < (temper === 'aggressive' ? 35 : 20)) { nest = s; break; }
     }
     if (!enemy && !nest) {
-      best = 25;
+      best = atHome ? 60 : 25;
       for (const f of food) { const d = dist(c, f); if (d < best && V.canSee(solid, c, f)) { meal = f; best = d; } }
     }
 
     let target = enemy || nest || meal;
     if (leader && dist(c, leader) > 6) target = leader;
     else if (temper === 'timid' && enemy) target = { x: c.x * 2 - enemy.x, y: c.y * 2 - enemy.y }; // 逃げる
-    else if (!enemy && c.s.nest > 0 && (dist(c, c.s) > (nest ? range + 35 : range) || (!nest && !meal && villages.has(c.s.id) && !atHome))) target = c.s;
+    else if (!enemy && c.s.nest > 0 && (villages.has(c.s.id)
+      ? !atHome && !nest && !meal
+      : dist(c, c.s) > (nest ? range + 35 : range))) target = c.s;
 
+    c.detour = (c.detour || 0) - dt;
+    if (c.detour > 0) target = null;
     if (target) {
       const d = dist(c, target) || 1;
       c.vx = (target.x - c.x) / d; c.vy = (target.y - c.y) / d;
@@ -347,6 +351,14 @@ function tick(dt) {
       const a = Math.random() * Math.PI * 2;
       c.vx = Math.cos(a); c.vy = Math.sin(a); c.turn = 1 + Math.random() * 2;
     }
+    for (const o of creatures.values()) {
+      const d = dist(c, o);
+      if (o === c || o.s !== c.s || d >= 3) continue;
+      const a = d ? Math.atan2(c.y - o.y, c.x - o.x) : Math.random() * Math.PI * 2;
+      const push = V.move((x, y) => pixels.has(x + ',' + y), c, Math.cos(a) * dt * 8, Math.sin(a) * dt * 8);
+      c.x = push.x; c.y = push.y;
+    }
+
     const atk = c.s.st.atk * (1 + (c.level - 1) * 0.25);
     if (!target || dist(c, target) > 1.5) {
       // 村の中にいて戦いも集合もないときは、城壁の内側で暮らす
@@ -359,6 +371,9 @@ function tick(dt) {
         else if ((temper === 'aggressive' || leader) && c.cool <= 0) {
           c.cool = 1;
           if (pixels.has(next.blocked[0])) damageWall(next.blocked[0], atk);
+        } else if (temper !== 'aggressive' && !leader) {
+          const a = Math.random() * Math.PI * 2;
+          c.vx = Math.cos(a); c.vy = Math.sin(a); c.detour = c.turn = 1;
         }
       }
     }
