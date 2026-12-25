@@ -82,6 +82,19 @@ function spawn(s) {
   creatures.set(id, { id, s, x: s.x, y: s.y, hp: s.st.hp, max: s.st.hp, level: 1, xp: 0, cool: 0, turn: 0, vx: 0, vy: 0 });
 }
 
+// 種の元になった絵をキャンバスから消す（描かれた色のままのドットだけ）
+function eraseSource(sprite, center) {
+  if (!sprite || !center || !isCoord(center.x) || !isCoord(center.y)) return;
+  const x0 = Math.round(center.x - sprite.w / 2), y0 = Math.round(center.y - sprite.h / 2);
+  const erased = [];
+  sprite.data.forEach((c, i) => {
+    const x = x0 + i % sprite.w, y = y0 + Math.floor(i / sprite.w), key = x + ',' + y;
+    if (c && pixels.get(key) === c) { pixels.delete(key); erased.push([x, y]); }
+  });
+  for (let i = 0; i < erased.length; i += 200)
+    broadcast({ type: 'draw', pts: erased.slice(i, i + 200), color: null });
+}
+
 function createNest(p, m) {
   const sprite = cleanSprite(m.sprite);
   if (!sprite || !isCoord(m.x) || !isCoord(m.y) || !sprite.data.some(c => c)) return;
@@ -94,6 +107,8 @@ function createNest(p, m) {
     temper: pick(TEMPERS, m.temper, 'normal'), range: pick(RANGES, m.range, 'normal'), owner: p.owner, name: p.name, x: m.x, y: m.y, sprite, st,
     nest: st.hp * 4, nestMax: st.hp * 4, level: 1, growth: 0, birth: 10, grain: 0 };
   species.set(s.id, s);
+  eraseSource(sprite, m.bodyAt);
+  eraseSource(nestSprite, m.nestAt);
   spawn(s); spawn(s); spawn(s);
   broadcast({ type: 'species', species: publicSpecies(s) });
   news(`${p.name} の新しい種「${s.title}」が生まれた！`);
