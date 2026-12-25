@@ -12,12 +12,19 @@
   canvas { position:fixed; inset:0; width:100%; height:100%; touch-action:none; cursor:crosshair; }
   .panel { position:fixed; display:flex; align-items:center; gap:6px; padding:8px; background:#fff;
     border:2px solid var(--ink); border-radius:10px; box-shadow:3px 3px 0 rgba(29,36,51,.2); }
-  #top { top:calc(10px + env(safe-area-inset-top)); left:10px; }
-  #info { top:calc(10px + env(safe-area-inset-top)); right:10px; font-size:12px; flex-direction:column; align-items:flex-end; gap:2px; }
-  #tools { bottom:calc(10px + env(safe-area-inset-bottom)); left:50%; transform:translateX(-50%);
-    flex-wrap:wrap; justify-content:center; width:max-content; max-width:calc(100% - 20px); }
-  #hint { position:fixed; top:calc(70px + env(safe-area-inset-top)); left:10px; right:10px; text-align:center;
-    font-size:12px; pointer-events:none; text-shadow:0 0 4px #fff,0 0 4px #fff; }
+  html,body { user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; }
+  #tools { top:calc(8px + env(safe-area-inset-top)); left:50%; transform:translateX(-50%);
+    flex-wrap:wrap; justify-content:center; width:max-content; max-width:calc(100% - 16px); }
+  #under { position:fixed; top:var(--under, 76px); left:8px; right:8px; display:flex; flex-wrap:wrap; gap:6px;
+    justify-content:space-between; align-items:center; font-size:12px; pointer-events:none; text-shadow:0 0 4px #fff,0 0 4px #fff; }
+  #name { pointer-events:auto; user-select:text; -webkit-user-select:text; }
+  #stick { position:fixed; left:calc(24px + env(safe-area-inset-left)); bottom:calc(24px + env(safe-area-inset-bottom));
+    width:130px; height:130px; border-radius:50%; background:rgba(29,36,51,.12); border:2px solid var(--ink); touch-action:none; }
+  #knob { position:absolute; left:38px; top:38px; width:50px; height:50px; border-radius:50%; background:var(--accent); }
+  #rally { position:fixed; right:24px; bottom:calc(40px + env(safe-area-inset-bottom)); width:84px; height:84px;
+    border-radius:50%; border:2px solid var(--ink); font-weight:700; touch-action:none; }
+  .sep { width:2px; align-self:stretch; background:var(--line); }
+  #custom { width:30px; height:30px; padding:0; border:0; background:none; }
   button,input { font:inherit; font-size:13px; border:1px solid var(--line); border-radius:6px; background:#fff; color:var(--ink); padding:6px 10px; }
   button { cursor:pointer; }
   button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
@@ -30,20 +37,25 @@
 <body>
 <canvas id="view"></canvas>
 
-<div class="panel" id="top"><input id="name" maxlength="12" placeholder="なまえ" aria-label="なまえ"></div>
-<div class="panel" id="info"><span id="status">ひとりで遊び中</span><span id="pos"></span></div>
-<div id="hint"></div>
 <div class="panel" id="tools">
-  <button data-mode="move">移動</button>
-  <button data-mode="draw" class="on">描く</button>
-  <button data-mode="erase">消す</button>
+  <button data-mode="draw" class="on">ペン</button>
+  <button data-mode="erase">消しゴム</button>
+  <button data-size="1" class="on">細</button>
+  <button data-size="3">中</button>
+  <button data-size="7">太</button>
+  <span class="sep"></span>
+  <span id="palette"></span>
+  <input type="color" id="custom" value="#14b8a6" aria-label="好きな色">
+  <span class="sep"></span>
+  <button id="undo">戻す</button>
+  <button id="redo">進む</button>
+  <span class="sep"></span>
   <button data-mode="avatar">自分の姿にする</button>
   <button data-mode="nest">巣を作る</button>
-  <button id="rally">集合</button>
-  <span id="palette"></span>
-  <button id="zoomOut" aria-label="縮小">−</button>
-  <button id="zoomIn" aria-label="拡大">＋</button>
 </div>
+<div id="under"><input id="name" maxlength="12" placeholder="なまえ" aria-label="なまえ"><span id="hint"></span><span><span id="status">ひとりで遊び中</span><br><span id="pos"></span></span></div>
+<div id="stick" aria-label="移動スティック"><div id="knob"></div></div>
+<button id="rally">集合</button>
 
 <script>
 (() => {
@@ -103,19 +115,6 @@
     else g.clearRect(lx, ly, 1, 1);
   }
 
-  // 2点間を線で補間して描く
-  function stroke(a, b) {
-    const n = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y), 1);
-    const col = mode === 'erase' ? null : color;
-    let pts = [];
-    for (let i = 0; i <= n; i++) {
-      const x = Math.round(a.x + (b.x - a.x) * i / n), y = Math.round(a.y + (b.y - a.y) * i / n);
-      setPixel(x, y, col);
-      pts.push([x, y]);
-      if (pts.length === 200 || i === n) { send({ type: 'draw', pts, color: col }); pts = []; }
-    }
-  }
-
   // --- 通信 ---
   function send(m) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); }
   function addPlayer(p) { others.set(p.id, { ...p, tx: p.x, ty: p.y, img: makeImage(p.sprite) }); }
@@ -169,30 +168,149 @@
   }
 
   // --- 操作 ---
+  let size = 1, action = null, undoStack = [], redoStack = [];
+  const pan = { x: 0, y: 0 }, cam = () => ({ x: me.x + pan.x, y: me.y + pan.y });
+  const touches = new Map();   // キャンバスに触れている指
+  let gesture = null;
+  const stickVec = { x: 0, y: 0 };
+  const painting = () => mode === 'draw' || mode === 'erase';
+
   const toWorld = e => ({
-    x: Math.floor(me.x + (e.clientX - innerWidth / 2) / cell),
-    y: Math.floor(me.y + (e.clientY - innerHeight / 2) / cell)
+    x: Math.floor(cam().x + (e.clientX - innerWidth / 2) / cell),
+    y: Math.floor(cam().y + (e.clientY - innerHeight / 2) / cell)
   });
 
+  // [x, y, color] の一覧を反映して、色ごとにまとめて送る
+  function apply(list) {
+    const groups = new Map();
+    for (const [x, y, c] of list) {
+      setPixel(x, y, c);
+      if (!groups.has(c)) groups.set(c, []);
+      groups.get(c).push([x, y]);
+    }
+    for (const [c, pts] of groups)
+      for (let i = 0; i < pts.length; i += 200) send({ type: 'draw', pts: pts.slice(i, i + 200), color: c });
+  }
+
+  // 2点間を太さ付きの線でつなぐ
+  function stroke(a, b) {
+    const n = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y), 1);
+    const col = mode === 'erase' ? null : color;
+    const half = Math.floor(size / 2), changed = new Map();
+    for (let i = 0; i <= n; i++) {
+      const cx = Math.round(a.x + (b.x - a.x) * i / n), cy = Math.round(a.y + (b.y - a.y) * i / n);
+      for (let y = cy - half; y <= cy + half; y++)
+        for (let x = cx - half; x <= cx + half; x++) {
+          const k = x + ',' + y, before = pixels.get(k) || null;
+          if (before === col || changed.has(k)) continue;
+          changed.set(k, [x, y, col]);
+          if (action && !action.has(k)) action.set(k, [x, y, before]);
+        }
+    }
+    apply([...changed.values()]);
+  }
+
+  function history(from, to) {
+    const list = from.pop();
+    if (!list) return;
+    to.push(list.map(([x, y]) => [x, y, pixels.get(x + ',' + y) || null]));
+    apply(list);
+  }
+  const undo = () => history(undoStack, redoStack), redo = () => history(redoStack, undoStack);
+  $('undo').onclick = undo;
+  $('redo').onclick = redo;
+
+  function finishAction() {
+    if (action && action.size) {
+      undoStack.push([...action.values()]);
+      if (undoStack.length > 50) undoStack.shift();
+      redoStack = [];
+    }
+    action = null;
+  }
+
+  const pinchState = () => {
+    const [a, b] = [...touches.values()];
+    return { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2,
+      d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1 };
+  };
+
+  // 画面上の点を固定したまま拡大縮小
+  function zoomAt(factor, sx, sy) {
+    const next = Math.max(3, Math.min(32, cell * factor));
+    pan.x += (sx - innerWidth / 2) * (1 / cell - 1 / next);
+    pan.y += (sy - innerHeight / 2) * (1 / cell - 1 / next);
+    cell = next;
+  }
+
   view.onpointerdown = e => {
-    if (pointer || e.button > 0) return;
+    if (e.button > 0 || (pointer && pointer.type === 'pen')) return; // ペン使用中は手のひらを無視
     document.activeElement.blur();
     view.setPointerCapture(e.pointerId);
-    pointer = { id: e.pointerId, clientX: e.clientX, clientY: e.clientY };
+    const info = { id: e.pointerId, type: e.pointerType, clientX: e.clientX, clientY: e.clientY };
+    if (e.pointerType === 'touch') touches.set(e.pointerId, info);
+    if (touches.size === 2) {
+      // 2本指：描きかけを取り消して、移動と拡大縮小
+      if (action) apply([...action.values()]);
+      action = pointer = null;
+      gesture = { ...pinchState(), moved: false, time: performance.now() };
+      return;
+    }
+    if (pointer || gesture) return;
+    pointer = info;
     last = start = toWorld(e);
-    if (mode === 'draw' || mode === 'erase') stroke(last, last);
+    if (painting()) { action = new Map(); stroke(last, last); }
   };
   view.onpointermove = e => {
+    const t = touches.get(e.pointerId);
+    if (t) { t.clientX = e.clientX; t.clientY = e.clientY; }
+    if (gesture) {
+      if (touches.size < 2) return;
+      const now = pinchState();
+      if (Math.hypot(now.x - gesture.x, now.y - gesture.y) > 3 || Math.abs(now.d - gesture.d) > 6) gesture.moved = true;
+      if (!gesture.moved) return;
+      pan.x -= (now.x - gesture.x) / cell; pan.y -= (now.y - gesture.y) / cell;
+      zoomAt(now.d / gesture.d, now.x, now.y);
+      Object.assign(gesture, now);
+      return;
+    }
     if (!pointer || e.pointerId !== pointer.id) return;
     pointer.clientX = e.clientX; pointer.clientY = e.clientY;
     const p = toWorld(e);
-    if (mode === 'draw' || mode === 'erase') stroke(last, p);
+    if (painting()) stroke(last, p);
     last = p;
   };
   view.onpointerup = view.onpointercancel = e => {
+    touches.delete(e.pointerId);
+    if (gesture) {
+      if (touches.size === 0) {
+        if (!gesture.moved && performance.now() - gesture.time < 300) undo(); // 2本指タップ
+        gesture = null;
+      }
+      return;
+    }
     if (!pointer || e.pointerId !== pointer.id) return;
-    if ((mode === 'avatar' || mode === 'nest') && e.type === 'pointerup') capture(start, toWorld(e));
+    if (painting()) finishAction();
+    else if (e.type === 'pointerup') capture(start, toWorld(e));
     pointer = null;
+  };
+
+  // スティック
+  const stick = $('stick'), knob = $('knob');
+  let stickId = null;
+  function moveStick(e) {
+    const r = stick.getBoundingClientRect();
+    let x = (e.clientX - r.left - r.width / 2) / 45, y = (e.clientY - r.top - r.height / 2) / 45;
+    const len = Math.hypot(x, y);
+    if (len > 1) { x /= len; y /= len; }
+    stickVec.x = x; stickVec.y = y;
+    knob.style.transform = `translate(${x * 40}px,${y * 40}px)`;
+  }
+  stick.onpointerdown = e => { stickId = e.pointerId; stick.setPointerCapture(e.pointerId); moveStick(e); };
+  stick.onpointermove = e => { if (e.pointerId === stickId) moveStick(e); };
+  stick.onpointerup = stick.onpointercancel = e => {
+    if (e.pointerId !== stickId) return;
+    stickId = null; stickVec.x = stickVec.y = 0; knob.style.transform = '';
   };
 
   // 囲んだ絵を自分の姿、または巣にする
@@ -214,21 +332,20 @@
     if (mode === 'nest') {
       if (!ws || ws.readyState !== 1) return say('巣を作るにはサーバーへの接続が必要です。');
       send({ type: 'nest', x: x0 + w / 2, y: y0 + h / 2, sprite: { w, h, data } });
-      return setMode('move');
+      return setMode('draw');
     }
     me.sprite = { w, h, data };
     me.img = makeImage(me.sprite);
     send({ type: 'sprite', sprite: me.sprite });
-    setMode('move');
+    setMode('draw');
     say('姿が変わりました。');
   }
 
   const HINTS = {
-    move: '画面を長押しした方向へ進みます（WASD・矢印キーでも移動）',
-    draw: 'ドラッグして描きます。移動は WASD・矢印キーか「移動」で',
-    erase: 'ドラッグして消します',
-    avatar: '自分の姿にしたい絵をドラッグで囲んでください（24×24まで）',
-    nest: '生き物にしたい絵を囲むと、その場所に巣ができます（24×24まで）'
+    draw: '1本指で描く／2本指で移動・拡大／2本指タップで戻す',
+    erase: '1本指で消す／2本指で移動・拡大',
+    avatar: '自分の姿にしたい絵を囲んでください',
+    nest: '生き物にしたい絵を囲んでください'
   };
   let hintTimer;
   function say(text) {
@@ -259,10 +376,22 @@
 
   $('rally').onclick = () => { send({ type: 'rally' }); say('10秒間、自分の生き物がついてきます。'); };
 
-  const zoom = d => cell = Math.max(4, Math.min(24, cell + d));
-  $('zoomIn').onclick = () => zoom(2);
-  $('zoomOut').onclick = () => zoom(-2);
-  view.addEventListener('wheel', e => zoom(e.deltaY < 0 ? 1 : -1), { passive: true });
+  $('rally').onpointerdown = () => { send({ type: 'rally' }); say('10秒間、自分の生き物がついてきます。'); };
+  $('custom').oninput = e => {
+    color = e.target.value;
+    document.querySelectorAll('.sw').forEach(b => b.classList.remove('on'));
+    setMode('draw');
+  };
+  document.querySelectorAll('[data-size]').forEach(b => b.onclick = () => {
+    size = +b.dataset.size;
+    document.querySelectorAll('[data-size]').forEach(o => o.classList.toggle('on', o === b));
+  });
+  view.addEventListener('wheel', e => {
+    e.preventDefault();
+    zoomAt(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX, e.clientY);
+  }, { passive: false });
+  // iPadのSafariでページ全体が拡大されるのを防ぐ
+  document.addEventListener('gesturestart', e => e.preventDefault());
 
   $('name').onchange = e => {
     me.name = e.target.value.trim() || 'プレイヤー';
@@ -270,7 +399,11 @@
     send({ type: 'name', name: me.name });
   };
   addEventListener('keydown', e => {
-    if (e.target.tagName === 'INPUT' || e.ctrlKey || e.metaKey) return;
+    if (e.target.tagName === 'INPUT') return;
+    if (e.ctrlKey || e.metaKey) {
+      if (e.code === 'KeyZ') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
+      return;
+    }
     if (e.code.startsWith('Arrow')) e.preventDefault();
     keys.add(e.code);
   });
@@ -282,6 +415,7 @@
   function resize() {
     dpr = devicePixelRatio || 1;
     view.width = innerWidth * dpr; view.height = innerHeight * dpr;
+    $('under').style.setProperty('--under', $('tools').getBoundingClientRect().bottom + 8 + 'px');
   }
   addEventListener('resize', resize);
 
@@ -289,17 +423,17 @@
     const has = (...k) => k.some(c => keys.has(c));
     let dx = has('KeyD','ArrowRight') - has('KeyA','ArrowLeft');
     let dy = has('KeyS','ArrowDown') - has('KeyW','ArrowUp');
-    if (mode === 'move' && pointer) {
-      const px = (pointer.clientX - innerWidth / 2) / cell, py = (pointer.clientY - innerHeight / 2) / cell;
-      if (Math.hypot(px, py) > 1) { dx = px; dy = py; }
-    }
+    if (stickVec.x || stickVec.y) { dx = stickVec.x; dy = stickVec.y; }
     const len = Math.hypot(dx, dy);
+    const power = Math.min(1, len);   // 傾きで速さが変わる
     if (len) {
       const clamp = v => Math.max(-LIMIT, Math.min(LIMIT, v));
-      me.x = clamp(me.x + dx / len * SPEED * dt);
-      me.y = clamp(me.y + dy / len * SPEED * dt);
+      me.x = clamp(me.x + dx / len * power * SPEED * dt);
+      me.y = clamp(me.y + dy / len * power * SPEED * dt);
+      // 歩き出したら視点を自分に戻す
+      if (!gesture) { const k = Math.min(1, dt * 8); pan.x -= pan.x * k; pan.y -= pan.y * k; }
       // 描きながら移動した場合も線をつなぐ
-      if (pointer && (mode === 'draw' || mode === 'erase')) {
+      if (pointer && painting()) {
         const p = toWorld(pointer);
         if (p.x !== last.x || p.y !== last.y) { stroke(last, p); last = p; }
       }
@@ -331,7 +465,7 @@
 
   function render() {
     const W = innerWidth, H = innerHeight;
-    const ox = Math.round(W / 2 - me.x * cell), oy = Math.round(H / 2 - me.y * cell);
+    const ox = Math.round(W / 2 - cam().x * cell), oy = Math.round(H / 2 - cam().y * cell);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
     ctx.imageSmoothingEnabled = false;
@@ -346,7 +480,9 @@
     for (let cy = Math.floor(-oy / size); cy * size + oy < H; cy++)
       for (let cx = Math.floor(-ox / size); cx * size + ox < W; cx++) {
         const c = chunks.get(cx + ',' + cy);
-        if (c) ctx.drawImage(c, ox + cx * size, oy + cy * size, size, size);
+        if (!c) continue;
+        const x0 = Math.round(ox + cx * size), y0 = Math.round(oy + cy * size);
+        ctx.drawImage(c, x0, y0, Math.round(ox + (cx + 1) * size) - x0, Math.round(oy + (cy + 1) * size) - y0);
       }
 
     const bar = (x, y, w, ratio, col) => {
@@ -386,9 +522,9 @@
         ctx.fillText(`● ${p.name} ${Math.round(Math.hypot(p.x - me.x, p.y - me.y))}`, tx, ty);
       }
     }
-    drawPlayer(me, W / 2, H / 2, true);
+    drawPlayer(me, ox + me.x * cell, oy + me.y * cell, true);
 
-    if ((mode === 'avatar' || mode === 'nest') && pointer) {
+    if (!painting() && pointer) {
       const x = Math.min(start.x, last.x), y = Math.min(start.y, last.y);
       ctx.strokeStyle = '#2f5bea'; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
       ctx.strokeRect(ox + x * cell, oy + y * cell,
