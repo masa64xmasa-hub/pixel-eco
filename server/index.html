@@ -1,289 +1,553 @@
-const http = require('http');
-const fs = require('fs');
-const path = require('path');
-const { WebSocketServer } = require('ws');
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Pixel Eco</title>
+<style>
+  :root { --ink:#1d2433; --paper:#fbfcfe; --line:#d5dbe7; --accent:#2f5bea; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; overflow:hidden; background:var(--paper); color:var(--ink);
+    font-family:"Hiragino Maru Gothic ProN","Yu Gothic UI",system-ui,sans-serif; }
+  canvas { position:fixed; inset:0; width:100%; height:100%; touch-action:none; cursor:crosshair; }
+  .panel { position:fixed; display:flex; align-items:center; gap:6px; padding:8px; background:#fff;
+    border:2px solid var(--ink); border-radius:10px; box-shadow:3px 3px 0 rgba(29,36,51,.2); }
+  html,body { user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; }
+  #tools { top:calc(8px + env(safe-area-inset-top)); left:50%; transform:translateX(-50%);
+    flex-wrap:wrap; justify-content:center; width:max-content; max-width:calc(100% - 16px); }
+  #under { position:fixed; top:var(--under, 76px); left:8px; right:8px; display:flex; flex-wrap:wrap; gap:6px;
+    justify-content:space-between; align-items:center; font-size:12px; pointer-events:none; text-shadow:0 0 4px #fff,0 0 4px #fff; }
+  #name { pointer-events:auto; user-select:text; -webkit-user-select:text; }
+  #stick { position:fixed; left:calc(24px + env(safe-area-inset-left)); bottom:calc(24px + env(safe-area-inset-bottom));
+    width:130px; height:130px; border-radius:50%; background:rgba(29,36,51,.12); border:2px solid var(--ink); touch-action:none; }
+  #knob { position:absolute; left:38px; top:38px; width:50px; height:50px; border-radius:50%; background:var(--accent); }
+  #rally { position:fixed; right:24px; bottom:calc(40px + env(safe-area-inset-bottom)); width:84px; height:84px;
+    border-radius:50%; border:2px solid var(--ink); font-weight:700; touch-action:none; }
+  .sep { width:2px; align-self:stretch; background:var(--line); }
+  #custom { width:30px; height:30px; padding:0; border:0; background:none; }
+  button,input { font:inherit; font-size:13px; border:1px solid var(--line); border-radius:6px; background:#fff; color:var(--ink); padding:6px 10px; }
+  button { cursor:pointer; }
+  button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
+  :focus-visible { outline:3px solid var(--accent); outline-offset:1px; }
+  #name { width:110px; }
+  .sw { width:26px; height:26px; padding:0; }
+  .sw.on { border:3px solid var(--ink); transform:scale(1.15); }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
 
-const PORT = process.env.PORT || 3000;
-const LIMIT = 1000000;          // 座標の上限（実質無限）
-const MAX_PIXELS = 200000;      // メモリ保護のための総ドット数上限
-const MAX_SPRITE = 24;
-const MAX_DOTS_PER_SEC = 20000;  // 1接続あたりの描画量制限
+<div class="panel" id="tools">
+  <button data-mode="draw" class="on">ペン</button>
+  <button data-mode="erase">消しゴム</button>
+  <button data-size="1" class="on">細</button>
+  <button data-size="3">中</button>
+  <button data-size="7">太</button>
+  <span class="sep"></span>
+  <span id="palette"></span>
+  <input type="color" id="custom" value="#14b8a6" aria-label="好きな色">
+  <span class="sep"></span>
+  <button id="undo">戻す</button>
+  <button id="redo">進む</button>
+  <span class="sep"></span>
+  <button data-mode="avatar">自分の姿にする</button>
+  <button data-mode="nest">巣を作る</button>
+</div>
+<div id="under"><input id="name" maxlength="12" placeholder="なまえ" aria-label="なまえ"><span id="hint"></span><span><span id="status">ひとりで遊び中</span><br><span id="pos"></span></span></div>
+<div id="stick" aria-label="移動スティック"><div id="knob"></div></div>
+<button id="rally">集合</button>
 
-const pixels = new Map();       // "x,y" -> color
-const players = new Map();      // ws -> player
-let nextId = 1;
+<script>
+(() => {
+  // サーバーを別の場所に置く場合のみ 'wss://xxx.onrender.com' を指定
+  const SERVER_URL = '';
+  const CHUNK = 64, SPEED = 30, MAX_SPRITE = 24, LIMIT = 1000000;
+  const COLORS = ['#1d2433','#ef4444','#f97316','#eab308','#22c55e','#3b82f6','#8b5cf6','#ec4899'];
 
-const isColor = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
-const isCoord = v => Number.isFinite(v) && Math.abs(v) <= LIMIT;
-const isCell = v => Number.isInteger(v) && Math.abs(v) <= LIMIT + 100000;
-const cleanName = n => (typeof n === 'string' && n.trim().slice(0, 12)) || 'プレイヤー';
+  const $ = id => document.getElementById(id);
+  const view = $('view'), ctx = view.getContext('2d');
+  const pixels = new Map();   // "x,y" -> color
+  const chunks = new Map();   // "cx,cy" -> canvas
+  const others = new Map();   // id -> player
+  const species = new Map();  // id -> 種
+  let creatures = new Map(), food = [], owner = 0;
+  let key = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+  try { key = localStorage.getItem('pe-key') || key; localStorage.setItem('pe-key', key); } catch {}
 
-function cleanSprite(s) {
-  if (!s || !Number.isInteger(s.w) || !Number.isInteger(s.h)) return null;
-  if (s.w < 1 || s.h < 1 || s.w > MAX_SPRITE || s.h > MAX_SPRITE) return null;
-  if (!Array.isArray(s.data) || s.data.length !== s.w * s.h) return null;
-  if (!s.data.every(c => c === null || isColor(c))) return null;
-  return { w: s.w, h: s.h, data: s.data };
-}
+  const rand = () => Math.floor(Math.random() * 301) - 150;
+  const me = { name: 'プレイヤー', x: rand(), y: rand(), sprite: defaultSprite() };
+  try { me.name = localStorage.getItem('pe-name') || me.name; } catch {}
+  $('name').value = me.name;
 
-// --- 生態系 ---
-const species = new Map();    // id -> 種（巣を含む）
-const creatures = new Map();  // id -> 生き物
-const owners = new Map();     // 秘密キー -> 公開ID
-let food = [];
-const MAX_NESTS = 3, MAX_SPECIES = 60, MAX_CREATURES = 300;
+  let mode = 'draw', color = COLORS[0], cell = 8, ws = null, retry = 1000;
+  let pointer = null, last = null, start = null;
+  const keys = new Set();
 
-const news = text => broadcast({ type: 'news', text });
-const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-const publicSpecies = s => ({ id: s.id, owner: s.owner, name: s.name, x: s.x, y: s.y, sprite: s.sprite });
+  function defaultSprite() {
+    const c = COLORS[1 + Math.floor(Math.random() * 7)];
+    const rows = ['.cccc.','cccccc','ckcckc','cccccc','cccccc','.c..c.'];
+    return { w: 6, h: 6, data: [...rows.join('')].map(ch => ch === 'c' ? c : ch === 'k' ? '#1d2433' : null) };
+  }
+  function makeImage(s) {
+    const c = document.createElement('canvas');
+    c.width = s.w; c.height = s.h;
+    const g = c.getContext('2d');
+    s.data.forEach((col, i) => { if (col) { g.fillStyle = col; g.fillRect(i % s.w, Math.floor(i / s.w), 1, 1); } });
+    return c;
+  }
+  me.img = makeImage(me.sprite);
+  const addSpecies = s => species.set(s.id, { ...s, img: makeImage(s.sprite), hp: 0, max: 1, level: 1 });
 
-// 描いた形で能力が決まる：大きいほど丈夫で遅く、ギザギザほど強い
-function stats({ w, h, data }) {
-  let filled = 0, edge = 0;
-  const at = (x, y) => x >= 0 && y >= 0 && x < w && y < h && data[y * w + x];
-  data.forEach((c, i) => {
-    if (!c) return;
-    const x = i % w, y = Math.floor(i / w);
-    filled++;
-    if (!at(x - 1, y) || !at(x + 1, y) || !at(x, y - 1) || !at(x, y + 1)) edge++;
-  });
-  return {
-    hp: Math.round(50 + filled * 0.8),
-    atk: Math.round(5 + 10 * edge / Math.max(1, filled)),
-    speed: Math.max(5, 14 - filled * 0.04)
-  };
-}
-
-function spawn(s) {
-  if (creatures.size >= MAX_CREATURES) return;
-  const id = nextId++;
-  creatures.set(id, { id, s, x: s.x, y: s.y, hp: s.st.hp, max: s.st.hp, level: 1, xp: 0, cool: 0, turn: 0, vx: 0, vy: 0 });
-}
-
-function createNest(p, m) {
-  const sprite = cleanSprite(m.sprite);
-  if (!sprite || !isCoord(m.x) || !isCoord(m.y) || !sprite.data.some(c => c)) return;
-  const mine = [...species.values()].filter(s => s.owner === p.owner).length;
-  if (mine >= MAX_NESTS || species.size >= MAX_SPECIES) return 'これ以上は巣を作れません（1人3種まで）。';
-  const st = stats(sprite);
-  const s = { id: nextId++, owner: p.owner, name: p.name, x: m.x, y: m.y, sprite, st,
-    nest: st.hp * 4, nestMax: st.hp * 4, level: 1, growth: 0, birth: 10, grain: 0 };
-  species.set(s.id, s);
-  spawn(s); spawn(s); spawn(s);
-  broadcast({ type: 'species', species: publicSpecies(s) });
-  news(`${p.name} の新しい種が生まれた！`);
-}
-
-function gainXp(c, n) {
-  c.xp += n;
-  if (c.level >= 5 || c.xp < c.level * 3) return;
-  c.xp = 0; c.level++;
-  c.max = Math.round(c.s.st.hp * (1 + (c.level - 1) * 0.35));
-  c.hp = c.max;
-}
-
-function tick(dt) {
-  const now = Date.now();
-  // 巣：エサを生み、仲間を増やす
-  for (const s of species.values()) {
-    if (s.nest <= 0) continue;
-    s.grain -= dt; s.birth -= dt;
-    if (s.grain <= 0 && food.length < 400) {
-      s.grain = 2.5;
-      const a = Math.random() * Math.PI * 2, r = 8 + Math.random() * 35;
-      food.push({ x: s.x + Math.cos(a) * r, y: s.y + Math.sin(a) * r });
+  // --- ピクセル ---
+  function setPixel(x, y, col) {
+    const cx = Math.floor(x / CHUNK), cy = Math.floor(y / CHUNK), ck = cx + ',' + cy;
+    if (col) pixels.set(x + ',' + y, col); else pixels.delete(x + ',' + y);
+    let c = chunks.get(ck);
+    if (!c) {
+      if (!col) return;
+      c = document.createElement('canvas');
+      c.width = c.height = CHUNK;
+      chunks.set(ck, c);
     }
-    if (s.birth <= 0) {
-      s.birth = 12;
-      let pop = 0;
-      for (const c of creatures.values()) if (c.s === s) pop++;
-      if (pop < 2 + s.level) spawn(s);
-    }
+    const g = c.getContext('2d');
+    const lx = x - cx * CHUNK, ly = y - cy * CHUNK;
+    if (col) { g.fillStyle = col; g.fillRect(lx, ly, 1, 1); }
+    else g.clearRect(lx, ly, 1, 1);
   }
 
-  const rallies = new Map();
-  for (const p of players.values()) if (p.rally > now) rallies.set(p.owner, p);
+  // --- 通信 ---
+  function send(m) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(m)); }
+  function addPlayer(p) { others.set(p.id, { ...p, tx: p.x, ty: p.y, img: makeImage(p.sprite) }); }
 
-  for (const c of creatures.values()) {
-    c.hp -= dt * 0.8; // 空腹
-    c.cool -= dt; c.turn -= dt;
-    if (c.hp <= 0) { creatures.delete(c.id); continue; }
+  function connect() {
+    const url = SERVER_URL || (location.host ? (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host : '');
+    if (!url) return;
+    ws = new WebSocket(url);
+    ws.onopen = () => {
+      retry = 1000;
+      send({ type: 'hello', key, name: me.name, x: me.x, y: me.y, sprite: me.sprite });
+    };
+    ws.onmessage = e => {
+      const m = JSON.parse(e.data);
+      if (m.type === 'welcome') {
+        pixels.clear(); chunks.clear(); others.clear();
+        m.pixels.forEach(([x, y, c]) => setPixel(x, y, c));
+        m.players.forEach(addPlayer);
+        owner = m.owner; species.clear(); creatures.clear();
+        m.species.forEach(addSpecies);
+        $('status').textContent = 'オンライン';
+      }
+      else if (m.type === 'species') addSpecies(m.species);
+      else if (m.type === 'extinct') species.delete(m.id);
+      else if (m.type === 'news') say(m.text);
+      else if (m.type === 'world') {
+        m.species.forEach(([id, hp, max, level]) => Object.assign(species.get(id) || {}, { hp, max, level }));
+        creatures = new Map(m.creatures.map(([id, sid, x, y, hp, level]) => {
+          const old = creatures.get(id);
+          return [id, { sid, tx: x, ty: y, x: old ? old.x : x, y: old ? old.y : y, hp, level }];
+        }));
+        food = m.food;
+      }
+      else if (m.type === 'join') addPlayer(m.player);
+      else if (m.type === 'leave') others.delete(m.id);
+      else if (m.type === 'draw') m.pts.forEach(([x, y]) => setPixel(x, y, m.color));
+      else {
+        const p = others.get(m.id);
+        if (!p) return;
+        if (m.type === 'move') { p.tx = m.x; p.ty = m.y; }
+        if (m.type === 'name') p.name = m.name;
+        if (m.type === 'sprite') { p.sprite = m.sprite; p.img = makeImage(m.sprite); }
+      }
+    };
+    ws.onclose = () => {
+      others.clear();
+      $('status').textContent = '再接続中…';
+      setTimeout(connect, retry);
+      retry = Math.min(retry * 2, 15000);
+    };
+  }
 
-    // 近くの敵 > 敵の巣 > エサ の順に狙う
-    let enemy = null, nest = null, meal = null, best = 20;
-    for (const o of creatures.values()) {
-      const d = dist(c, o);
-      if (o.s.owner !== c.s.owner && d < best) { enemy = o; best = d; }
-    }
-    if (!enemy) for (const s of species.values()) {
-      if (s.owner !== c.s.owner && s.nest > 0 && dist(c, s) < 20) { nest = s; break; }
-    }
-    if (!enemy && !nest) {
-      best = 25;
-      for (const f of food) { const d = dist(c, f); if (d < best) { meal = f; best = d; } }
-    }
+  // --- 操作 ---
+  let size = 1, action = null, undoStack = [], redoStack = [];
+  const pan = { x: 0, y: 0 }, cam = () => ({ x: me.x + pan.x, y: me.y + pan.y });
+  const touches = new Map();   // キャンバスに触れている指
+  let gesture = null;
+  const stickVec = { x: 0, y: 0 };
+  const painting = () => mode === 'draw' || mode === 'erase';
 
-    const leader = rallies.get(c.s.owner);
-    let target = enemy || nest || meal;
-    if (leader && dist(c, leader) > 6) target = leader;
-    else if (!target && c.s.nest > 0 && dist(c, c.s) > 40) target = c.s;
+  const toWorld = e => ({
+    x: Math.floor(cam().x + (e.clientX - innerWidth / 2) / cell),
+    y: Math.floor(cam().y + (e.clientY - innerHeight / 2) / cell)
+  });
 
-    if (target) {
-      const d = dist(c, target) || 1;
-      c.vx = (target.x - c.x) / d; c.vy = (target.y - c.y) / d;
-    } else if (c.turn <= 0) {
-      const a = Math.random() * Math.PI * 2;
-      c.vx = Math.cos(a); c.vy = Math.sin(a); c.turn = 1 + Math.random() * 2;
+  // [x, y, color] の一覧を反映して、色ごとにまとめて送る
+  function apply(list) {
+    const groups = new Map();
+    for (const [x, y, c] of list) {
+      setPixel(x, y, c);
+      if (!groups.has(c)) groups.set(c, []);
+      groups.get(c).push([x, y]);
     }
-    if (!target || dist(c, target) > 1.5) {
-      c.x += c.vx * c.s.st.speed * dt;
-      c.y += c.vy * c.s.st.speed * dt;
-    }
+    for (const [c, pts] of groups)
+      for (let i = 0; i < pts.length; i += 200) send({ type: 'draw', pts: pts.slice(i, i + 200), color: c });
+  }
 
-    const atk = c.s.st.atk * (1 + (c.level - 1) * 0.25);
-    if (enemy && c.cool <= 0 && dist(c, enemy) < 4) {
-      enemy.hp -= atk; c.cool = 0.8;
-      if (enemy.hp <= 0) { creatures.delete(enemy.id); gainXp(c, 3); c.hp = Math.min(c.max, c.hp + 25); }
-    } else if (nest && c.cool <= 0 && dist(c, nest) < 5) {
-      nest.nest -= atk; c.cool = 1;
-      if (nest.nest <= 0) news(`${c.s.name} の生き物が ${nest.name} の巣を壊した！`);
+  // 2点間を太さ付きの線でつなぐ
+  function stroke(a, b) {
+    const n = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y), 1);
+    const col = mode === 'erase' ? null : color;
+    const half = Math.floor(size / 2), changed = new Map();
+    for (let i = 0; i <= n; i++) {
+      const cx = Math.round(a.x + (b.x - a.x) * i / n), cy = Math.round(a.y + (b.y - a.y) * i / n);
+      for (let y = cy - half; y <= cy + half; y++)
+        for (let x = cx - half; x <= cx + half; x++) {
+          const k = x + ',' + y, before = pixels.get(k) || null;
+          if (before === col || changed.has(k)) continue;
+          changed.set(k, [x, y, col]);
+          if (action && !action.has(k)) action.set(k, [x, y, before]);
+        }
     }
-    const i = food.findIndex(f => dist(c, f) < 2.5);
-    if (i >= 0) {
-      food.splice(i, 1);
-      c.hp = Math.min(c.max, c.hp + 25);
-      gainXp(c, 1);
-      if (c.s.nest > 0 && c.s.level < 5 && ++c.s.growth >= c.s.level * 10) {
-        c.s.growth = 0; c.s.level++;
-        c.s.nestMax += 100; c.s.nest = c.s.nestMax;
-        news(`${c.s.name} の巣がレベル${c.s.level}に成長した！`);
+    apply([...changed.values()]);
+  }
+
+  function history(from, to) {
+    const list = from.pop();
+    if (!list) return;
+    to.push(list.map(([x, y]) => [x, y, pixels.get(x + ',' + y) || null]));
+    apply(list);
+  }
+  const undo = () => history(undoStack, redoStack), redo = () => history(redoStack, undoStack);
+  $('undo').onclick = undo;
+  $('redo').onclick = redo;
+
+  function finishAction() {
+    if (action && action.size) {
+      undoStack.push([...action.values()]);
+      if (undoStack.length > 50) undoStack.shift();
+      redoStack = [];
+    }
+    action = null;
+  }
+
+  const pinchState = () => {
+    const [a, b] = [...touches.values()];
+    return { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2,
+      d: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) || 1 };
+  };
+
+  // 画面上の点を固定したまま拡大縮小
+  function zoomAt(factor, sx, sy) {
+    const next = Math.max(3, Math.min(32, cell * factor));
+    pan.x += (sx - innerWidth / 2) * (1 / cell - 1 / next);
+    pan.y += (sy - innerHeight / 2) * (1 / cell - 1 / next);
+    cell = next;
+  }
+
+  view.onpointerdown = e => {
+    if (e.button > 0 || (pointer && pointer.type === 'pen')) return; // ペン使用中は手のひらを無視
+    document.activeElement.blur();
+    view.setPointerCapture(e.pointerId);
+    const info = { id: e.pointerId, type: e.pointerType, clientX: e.clientX, clientY: e.clientY };
+    if (e.pointerType === 'touch') touches.set(e.pointerId, info);
+    if (touches.size === 2) {
+      // 2本指：描きかけを取り消して、移動と拡大縮小
+      if (action) apply([...action.values()]);
+      action = pointer = null;
+      gesture = { ...pinchState(), moved: false, time: performance.now() };
+      return;
+    }
+    if (pointer || gesture) return;
+    pointer = info;
+    last = start = toWorld(e);
+    if (painting()) { action = new Map(); stroke(last, last); }
+  };
+  view.onpointermove = e => {
+    const t = touches.get(e.pointerId);
+    if (t) { t.clientX = e.clientX; t.clientY = e.clientY; }
+    if (gesture) {
+      if (touches.size < 2) return;
+      const now = pinchState();
+      if (Math.hypot(now.x - gesture.x, now.y - gesture.y) > 3 || Math.abs(now.d - gesture.d) > 6) gesture.moved = true;
+      if (!gesture.moved) return;
+      pan.x -= (now.x - gesture.x) / cell; pan.y -= (now.y - gesture.y) / cell;
+      zoomAt(now.d / gesture.d, now.x, now.y);
+      Object.assign(gesture, now);
+      return;
+    }
+    if (!pointer || e.pointerId !== pointer.id) return;
+    pointer.clientX = e.clientX; pointer.clientY = e.clientY;
+    const p = toWorld(e);
+    if (painting()) stroke(last, p);
+    last = p;
+  };
+  view.onpointerup = view.onpointercancel = e => {
+    touches.delete(e.pointerId);
+    if (gesture) {
+      if (touches.size === 0) {
+        if (!gesture.moved && performance.now() - gesture.time < 300) undo(); // 2本指タップ
+        gesture = null;
+      }
+      return;
+    }
+    if (!pointer || e.pointerId !== pointer.id) return;
+    if (painting()) finishAction();
+    else if (e.type === 'pointerup') capture(start, toWorld(e));
+    pointer = null;
+  };
+
+  // スティック
+  const stick = $('stick'), knob = $('knob');
+  let stickId = null;
+  function moveStick(e) {
+    const r = stick.getBoundingClientRect();
+    let x = (e.clientX - r.left - r.width / 2) / 45, y = (e.clientY - r.top - r.height / 2) / 45;
+    const len = Math.hypot(x, y);
+    if (len > 1) { x /= len; y /= len; }
+    stickVec.x = x; stickVec.y = y;
+    knob.style.transform = `translate(${x * 40}px,${y * 40}px)`;
+  }
+  stick.onpointerdown = e => { stickId = e.pointerId; stick.setPointerCapture(e.pointerId); moveStick(e); };
+  stick.onpointermove = e => { if (e.pointerId === stickId) moveStick(e); };
+  stick.onpointerup = stick.onpointercancel = e => {
+    if (e.pointerId !== stickId) return;
+    stickId = null; stickVec.x = stickVec.y = 0; knob.style.transform = '';
+  };
+
+  // 囲んだ絵を自分の姿、または巣にする
+  function capture(a, b) {
+    const found = [];
+    for (let y = Math.min(a.y, b.y); y <= Math.max(a.y, b.y); y++)
+      for (let x = Math.min(a.x, b.x); x <= Math.max(a.x, b.x); x++) {
+        const c = pixels.get(x + ',' + y);
+        if (c) found.push([x, y, c]);
+        if (found.length > MAX_SPRITE * MAX_SPRITE) return say('大きすぎます。24×24以内で囲んでください。');
+      }
+    if (found.length < 3) return say('3ドット以上の絵を囲んでください。');
+    const xs = found.map(f => f[0]), ys = found.map(f => f[1]);
+    const x0 = Math.min(...xs), y0 = Math.min(...ys);
+    const w = Math.max(...xs) - x0 + 1, h = Math.max(...ys) - y0 + 1;
+    if (w > MAX_SPRITE || h > MAX_SPRITE) return say('大きすぎます。24×24以内で囲んでください。');
+    const data = new Array(w * h).fill(null);
+    found.forEach(([x, y, c]) => data[(y - y0) * w + x - x0] = c);
+    if (mode === 'nest') {
+      if (!ws || ws.readyState !== 1) return say('巣を作るにはサーバーへの接続が必要です。');
+      send({ type: 'nest', x: x0 + w / 2, y: y0 + h / 2, sprite: { w, h, data } });
+      return setMode('draw');
+    }
+    me.sprite = { w, h, data };
+    me.img = makeImage(me.sprite);
+    send({ type: 'sprite', sprite: me.sprite });
+    setMode('draw');
+    say('姿が変わりました。');
+  }
+
+  const HINTS = {
+    draw: '1本指で描く／2本指で移動・拡大／2本指タップで戻す',
+    erase: '1本指で消す／2本指で移動・拡大',
+    avatar: '自分の姿にしたい絵を囲んでください',
+    nest: '生き物にしたい絵を囲んでください'
+  };
+  let hintTimer;
+  function say(text) {
+    $('hint').textContent = text;
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(() => $('hint').textContent = HINTS[mode], 2500);
+  }
+  function setMode(m) {
+    mode = m;
+    clearTimeout(hintTimer);
+    $('hint').textContent = HINTS[m];
+    document.querySelectorAll('[data-mode]').forEach(b => b.classList.toggle('on', b.dataset.mode === m));
+  }
+  document.querySelectorAll('[data-mode]').forEach(b => b.onclick = () => setMode(b.dataset.mode));
+
+  COLORS.forEach((c, i) => {
+    const b = document.createElement('button');
+    b.className = 'sw' + (i ? '' : ' on');
+    b.style.background = c;
+    b.setAttribute('aria-label', '色' + (i + 1));
+    b.onclick = () => {
+      color = c;
+      document.querySelectorAll('.sw').forEach(s => s.classList.toggle('on', s === b));
+      setMode('draw');
+    };
+    $('palette').append(b, ' ');
+  });
+
+  $('rally').onclick = () => { send({ type: 'rally' }); say('10秒間、自分の生き物がついてきます。'); };
+
+  $('rally').onpointerdown = () => { send({ type: 'rally' }); say('10秒間、自分の生き物がついてきます。'); };
+  $('custom').oninput = e => {
+    color = e.target.value;
+    document.querySelectorAll('.sw').forEach(b => b.classList.remove('on'));
+    setMode('draw');
+  };
+  document.querySelectorAll('[data-size]').forEach(b => b.onclick = () => {
+    size = +b.dataset.size;
+    document.querySelectorAll('[data-size]').forEach(o => o.classList.toggle('on', o === b));
+  });
+  view.addEventListener('wheel', e => {
+    e.preventDefault();
+    zoomAt(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX, e.clientY);
+  }, { passive: false });
+  // iPadのSafariでページ全体が拡大されるのを防ぐ
+  document.addEventListener('gesturestart', e => e.preventDefault());
+
+  $('name').onchange = e => {
+    me.name = e.target.value.trim() || 'プレイヤー';
+    try { localStorage.setItem('pe-name', me.name); } catch {}
+    send({ type: 'name', name: me.name });
+  };
+  addEventListener('keydown', e => {
+    if (e.target.tagName === 'INPUT') return;
+    if (e.ctrlKey || e.metaKey) {
+      if (e.code === 'KeyZ') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
+      return;
+    }
+    if (e.code.startsWith('Arrow')) e.preventDefault();
+    keys.add(e.code);
+  });
+  addEventListener('keyup', e => keys.delete(e.code));
+  addEventListener('blur', () => keys.clear());
+
+  // --- ループ ---
+  let prev = performance.now(), sent = 0, dpr = 1;
+  function resize() {
+    dpr = devicePixelRatio || 1;
+    view.width = innerWidth * dpr; view.height = innerHeight * dpr;
+    $('under').style.setProperty('--under', $('tools').getBoundingClientRect().bottom + 8 + 'px');
+  }
+  addEventListener('resize', resize);
+
+  function update(dt, now) {
+    const has = (...k) => k.some(c => keys.has(c));
+    let dx = has('KeyD','ArrowRight') - has('KeyA','ArrowLeft');
+    let dy = has('KeyS','ArrowDown') - has('KeyW','ArrowUp');
+    if (stickVec.x || stickVec.y) { dx = stickVec.x; dy = stickVec.y; }
+    const len = Math.hypot(dx, dy);
+    const power = Math.min(1, len);   // 傾きで速さが変わる
+    if (len) {
+      const clamp = v => Math.max(-LIMIT, Math.min(LIMIT, v));
+      me.x = clamp(me.x + dx / len * power * SPEED * dt);
+      me.y = clamp(me.y + dy / len * power * SPEED * dt);
+      // 歩き出したら視点を自分に戻す
+      if (!gesture) { const k = Math.min(1, dt * 8); pan.x -= pan.x * k; pan.y -= pan.y * k; }
+      // 描きながら移動した場合も線をつなぐ
+      if (pointer && painting()) {
+        const p = toWorld(pointer);
+        if (p.x !== last.x || p.y !== last.y) { stroke(last, p); last = p; }
       }
     }
-  }
-
-  // 巣も生き残りもなくなった種は絶滅
-  for (const s of species.values()) {
-    if (s.nest > 0 || [...creatures.values()].some(c => c.s === s)) continue;
-    species.delete(s.id);
-    broadcast({ type: 'extinct', id: s.id });
-    news(`${s.name} の種が絶滅した…`);
-  }
-}
-
-let frame = 0;
-setInterval(() => {
-  tick(0.1);
-  if (++frame % 2) return;
-  broadcast({
-    type: 'world',
-    species: [...species.values()].map(s => [s.id, Math.max(0, s.nest), s.nestMax, s.level]),
-    creatures: [...creatures.values()].map(c => [c.id, c.s.id, +c.x.toFixed(1), +c.y.toFixed(1), c.hp / c.max, c.level]),
-    food: food.map(f => [Math.round(f.x), Math.round(f.y)])
-  });
-}, 100);
-
-const server = http.createServer((req, res) => {
-  if (req.url.split('?')[0] !== '/') { res.writeHead(404); return res.end(); }
-  fs.readFile(path.join(__dirname, 'index.html'), (err, html) => {
-    if (err) { res.writeHead(500); return res.end('index.html not found'); }
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-    res.end(html);
-  });
-});
-
-const wss = new WebSocketServer({ server, maxPayload: 16 * 1024 });
-
-function broadcast(data, except) {
-  const msg = JSON.stringify(data);
-  for (const ws of players.keys()) {
-    if (ws !== except && ws.readyState === 1) ws.send(msg);
-  }
-}
-
-function handle(ws, m) {
-  let p = players.get(ws);
-
-  if (m.type === 'hello') {
-    const sprite = cleanSprite(m.sprite);
-    if (p || !sprite || !isCoord(m.x) || !isCoord(m.y)) return;
-    if (typeof m.key !== 'string' || m.key.length > 40) return;
-    if (!owners.has(m.key)) owners.set(m.key, nextId++);
-    p = { owner: owners.get(m.key), rally: 0, id: nextId++, name: cleanName(m.name), x: m.x, y: m.y, sprite };
-    ws.send(JSON.stringify({
-      type: 'welcome',
-      owner: p.owner,
-      species: [...species.values()].map(publicSpecies),
-      pixels: Array.from(pixels, ([k, c]) => [...k.split(',').map(Number), c]),
-      players: Array.from(players.values())
-    }));
-    players.set(ws, p);
-    broadcast({ type: 'join', player: p }, ws);
-    return;
-  }
-  if (!p) return;
-
-  if (m.type === 'nest') {
-    const error = createNest(p, m);
-    if (error) ws.send(JSON.stringify({ type: 'news', text: error }));
-  } else if (m.type === 'rally') {
-    p.rally = Date.now() + 10000;
-  } else if (m.type === 'move' && isCoord(m.x) && isCoord(m.y)) {
-    p.x = m.x; p.y = m.y;
-    broadcast({ type: 'move', id: p.id, x: p.x, y: p.y }, ws);
-  } else if (m.type === 'name') {
-    p.name = cleanName(m.name);
-    broadcast({ type: 'name', id: p.id, name: p.name }, ws);
-  } else if (m.type === 'sprite') {
-    const sprite = cleanSprite(m.sprite);
-    if (!sprite) return;
-    p.sprite = sprite;
-    broadcast({ type: 'sprite', id: p.id, sprite }, ws);
-  } else if (m.type === 'draw') {
-    if (!Array.isArray(m.pts) || m.pts.length > 200) return;
-    if (m.color !== null && !isColor(m.color)) return;
-    const now = Date.now();
-    if (now - ws.windowStart > 1000) { ws.windowStart = now; ws.dots = 0; }
-    ws.dots += m.pts.length;
-    if (ws.dots > MAX_DOTS_PER_SEC) return;
-
-    const applied = [];
-    for (const pt of m.pts) {
-      if (!Array.isArray(pt) || !isCell(pt[0]) || !isCell(pt[1])) continue;
-      const key = pt[0] + ',' + pt[1];
-      if (m.color === null) pixels.delete(key);
-      else if (pixels.has(key) || pixels.size < MAX_PIXELS) pixels.set(key, m.color);
-      else continue;
-      applied.push([pt[0], pt[1]]);
+    if (now - sent > 66 && (me.x !== me.sx || me.y !== me.sy)) {
+      send({ type: 'move', x: me.x, y: me.y });
+      me.sx = me.x; me.sy = me.y; sent = now;
     }
-    if (applied.length) broadcast({ type: 'draw', pts: applied, color: m.color }, ws);
+    for (const c of creatures.values()) {
+      const k = Math.min(1, dt * 10);
+      c.x += (c.tx - c.x) * k; c.y += (c.ty - c.y) * k;
+    }
+    for (const p of others.values()) {
+      const k = Math.min(1, dt * 12);
+      p.x += (p.tx - p.x) * k; p.y += (p.ty - p.y) * k;
+    }
   }
-}
 
-wss.on('connection', ws => {
-  ws.alive = true;
-  ws.windowStart = 0;
-  ws.dots = 0;
-  ws.on('pong', () => ws.alive = true);
-  ws.on('error', e => console.error('WS Error:', e.message));
-  ws.on('message', raw => {
-    try { handle(ws, JSON.parse(raw.toString())); }
-    catch (e) { console.error('Message Error:', e.message); }
-  });
-  ws.on('close', () => {
-    const p = players.get(ws);
-    if (!p) return;
-    players.delete(ws);
-    broadcast({ type: 'leave', id: p.id });
-  });
-});
-
-// 応答のない接続を切断（残像プレイヤー防止）
-setInterval(() => {
-  for (const ws of wss.clients) {
-    if (!ws.alive) { ws.terminate(); continue; }
-    ws.alive = false;
-    ws.ping();
+  function drawPlayer(p, sx, sy, isMe) {
+    const w = p.img.width * cell, h = p.img.height * cell;
+    ctx.drawImage(p.img, sx - w / 2, sy - h / 2, w, h);
+    ctx.font = 'bold 12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.lineWidth = 3; ctx.strokeStyle = '#fff';
+    ctx.fillStyle = isMe ? '#2f5bea' : '#1d2433';
+    ctx.strokeText(p.name, sx, sy - h / 2 - 6);
+    ctx.fillText(p.name, sx, sy - h / 2 - 6);
   }
-}, 30000);
 
-server.listen(PORT, () => console.log(`Pixel Eco server listening on port ${PORT}`));
+  function render() {
+    const W = innerWidth, H = innerHeight;
+    const ox = Math.round(W / 2 - cam().x * cell), oy = Math.round(H / 2 - cam().y * cell);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    ctx.imageSmoothingEnabled = false;
+
+    // 無限に続くドットグリッド
+    ctx.fillStyle = '#d5dbe7';
+    const gap = cell * 4;
+    for (let x = ((ox % gap) + gap) % gap; x < W; x += gap)
+      for (let y = ((oy % gap) + gap) % gap; y < H; y += gap) ctx.fillRect(x, y, 2, 2);
+
+    const size = CHUNK * cell;
+    for (let cy = Math.floor(-oy / size); cy * size + oy < H; cy++)
+      for (let cx = Math.floor(-ox / size); cx * size + ox < W; cx++) {
+        const c = chunks.get(cx + ',' + cy);
+        if (!c) continue;
+        const x0 = Math.round(ox + cx * size), y0 = Math.round(oy + cy * size);
+        ctx.drawImage(c, x0, y0, Math.round(ox + (cx + 1) * size) - x0, Math.round(oy + (cy + 1) * size) - y0);
+      }
+
+    const bar = (x, y, w, ratio, col) => {
+      ctx.fillStyle = '#d5dbe7'; ctx.fillRect(x - w / 2, y, w, 4);
+      ctx.fillStyle = col; ctx.fillRect(x - w / 2, y, w * ratio, 4);
+    };
+    const tint = s => s.owner === owner ? '#2f5bea' : '#ef4444';
+    ctx.fillStyle = '#22c55e';
+    food.forEach(([x, y]) => ctx.fillRect(ox + x * cell, oy + y * cell, cell, cell));
+    for (const s of species.values()) {
+      if (s.hp <= 0) continue;
+      const x = ox + s.x * cell, y = oy + s.y * cell, r = Math.max(s.img.width, s.img.height) * cell * 0.75;
+      ctx.strokeStyle = tint(s); ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.stroke();
+      bar(x, y + r + 4, r * 2, s.hp / s.max, tint(s));
+      ctx.fillStyle = tint(s); ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillText(`${s.name}の巣 Lv${s.level}`, x, y + r + 22);
+    }
+    for (const c of creatures.values()) {
+      const s = species.get(c.sid);
+      if (!s) continue;
+      const k = cell * (0.5 + c.level * 0.12);   // レベルが上がると大きくなる
+      const w = s.img.width * k, h = s.img.height * k, x = ox + c.x * cell, y = oy + c.y * cell;
+      ctx.drawImage(s.img, x - w / 2, y - h / 2, w, h);
+      bar(x, y - h / 2 - 6, w, c.hp, tint(s));
+    }
+
+    for (const p of others.values()) {
+      const sx = ox + p.x * cell, sy = oy + p.y * cell;
+      if (sx > 0 && sx < W && sy > 0 && sy < H) drawPlayer(p, sx, sy, false);
+      else {
+        // 画面外のプレイヤーは端に名前と距離を表示
+        const tx = Math.max(50, Math.min(W - 50, sx)), ty = Math.max(90, Math.min(H - 120, sy));
+        ctx.fillStyle = '#2f5bea';
+        ctx.font = 'bold 12px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(`● ${p.name} ${Math.round(Math.hypot(p.x - me.x, p.y - me.y))}`, tx, ty);
+      }
+    }
+    drawPlayer(me, ox + me.x * cell, oy + me.y * cell, true);
+
+    if (!painting() && pointer) {
+      const x = Math.min(start.x, last.x), y = Math.min(start.y, last.y);
+      ctx.strokeStyle = '#2f5bea'; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
+      ctx.strokeRect(ox + x * cell, oy + y * cell,
+        (Math.abs(last.x - start.x) + 1) * cell, (Math.abs(last.y - start.y) + 1) * cell);
+      ctx.setLineDash([]);
+    }
+    const mine = [...species.values()].filter(s => s.owner === owner);
+    const count = [...creatures.values()].filter(c => species.get(c.sid)?.owner === owner).length;
+    $('pos').textContent = `${others.size + 1}人　種 ${mine.length}　生き物 ${count}　(${Math.round(me.x)}, ${Math.round(me.y)})`;
+  }
+
+  function loop(now) {
+    update(Math.min(0.05, (now - prev) / 1000), now);
+    prev = now;
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  resize();
+  setMode('draw');
+  connect();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
