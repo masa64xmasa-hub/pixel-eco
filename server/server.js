@@ -177,7 +177,7 @@ function score(ownerId, field) {
   if (a) a[field]++;
 }
 let food = [];
-const MAX_NESTS = 3, MAX_SPECIES = 60, MAX_CREATURES = 300;
+const MAX_NESTS = 1, MAX_SPECIES = 60, MAX_CREATURES = 300;
 
 const news = text => broadcast({ type: 'news', text });
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
@@ -246,7 +246,7 @@ function createNest(p, m) {
   const sprite = cleanSprite(m.sprite);
   if (!sprite || !isCoord(m.x) || !isCoord(m.y) || !sprite.data.some(c => c)) return;
   const mine = [...species.values()].filter(s => s.owner === p.owner).length;
-  if (mine >= MAX_NESTS || species.size >= MAX_SPECIES) return 'これ以上は巣を作れません（1人3種まで）。';
+  if (mine >= MAX_NESTS || species.size >= MAX_SPECIES) return 'これ以上は巣を作れません（1人1種まで）。';
   const spot = Math.floor(m.x) + ',' + Math.floor(m.y);
   for (const [id, v] of villages) {
     const owner = species.get(id)?.owner;
