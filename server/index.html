@@ -144,7 +144,7 @@
         m.species.forEach(([id, hp, max, level]) => Object.assign(species.get(id) || {}, { hp, max, level }));
         creatures = new Map(m.creatures.map(([id, sid, x, y, hp, level]) => {
           const old = creatures.get(id);
-          return [id, { sid, tx: x, ty: y, x: old ? old.x : x, y: old ? old.y : y, hp, level }];
+          return [id, { sid, anim: old ? old.anim : {}, tx: x, ty: y, x: old ? old.x : x, y: old ? old.y : y, hp, level }];
         }));
         food = m.food;
       }
@@ -419,6 +419,47 @@
   }
   addEventListener('resize', resize);
 
+  // --- 歩きアニメーション ---
+  // 移動している間だけ揺れの強さ(amp)を上げ、歩幅の位相(t)を進める
+  let dust = [];   // 足元の土ぼこり（ワールド座標）
+  function walk(a, x, y, dt, foot) {
+    const dx = a.x === undefined ? 0 : x - a.x;
+    // 左右に動いたら向きを変える（上下移動では直前の向きを保つ）
+    if (Math.abs(dx) > dt) a.face = dx > 0 ? 1 : -1;
+    a.puff = (a.puff || 0) - dt;
+    if (a.amp > 0.6 && a.puff <= 0 && dust.length < 200) {
+      a.puff = 0.12;
+      dust.push({ x: x - (a.face || 1) * foot * 0.3, y: y + foot * 0.5, life: 0.4 });
+    }
+    const moved = a.x === undefined ? 0 : Math.hypot(x - a.x, y - a.y);
+    a.x = x; a.y = y;
+    a.amp = (a.amp || 0) + ((moved > dt ? 1 : 0) - (a.amp || 0)) * Math.min(1, dt * 10);
+    a.t = (a.t || 0) + dt * 14 * a.amp;
+  }
+
+  // 体を弾ませて傾け、下の部分を左右交互に持ち上げて足踏みに見せる
+  function drawWalking(img, cx, cy, w, h, a = {}) {
+    const step = Math.sin(a.t || 0) * (a.amp || 0);
+    const k = h / img.height;
+    const top = Math.max(1, Math.floor(img.height * 0.7)), legs = img.height - top;
+    const half = Math.ceil(img.width / 2);
+    ctx.save();
+    ctx.translate(cx, cy + h / 2);
+    ctx.translate(0, -Math.abs(step) * h * 0.14);
+    const face = a.face || 1;
+    ctx.scale(face, 1);                       // 左へ進むときは左右反転
+    ctx.rotate((a.amp || 0) * 0.14 + step * 0.08);   // 進む方向へ前かがみ
+    ctx.drawImage(img, 0, 0, img.width, top, -w / 2, -h, w, top * k);
+    if (legs > 0) {
+      const part = (sx, sw, lift) => {
+        if (sw > 0) ctx.drawImage(img, sx, top, sw, legs, -w / 2 + sx * k, -h + top * k - lift, sw * k, legs * k);
+      };
+      part(0, half, Math.max(0, step) * k * 1.5);
+      part(half, img.width - half, Math.max(0, -step) * k * 1.5);
+    }
+    ctx.restore();
+  }
+
   function update(dt, now) {
     const has = (...k) => k.some(c => keys.has(c));
     let dx = has('KeyD','ArrowRight') - has('KeyA','ArrowLeft');
@@ -442,19 +483,24 @@
       send({ type: 'move', x: me.x, y: me.y });
       me.sx = me.x; me.sy = me.y; sent = now;
     }
+    walk(me.anim ||= {}, me.x, me.y, dt, me.img.height);
+    dust.forEach(d => d.life -= dt);
+    dust = dust.filter(d => d.life > 0);
     for (const c of creatures.values()) {
       const k = Math.min(1, dt * 10);
       c.x += (c.tx - c.x) * k; c.y += (c.ty - c.y) * k;
+      walk(c.anim, c.x, c.y, dt, species.get(c.sid)?.sprite.h * 0.7 || 4);
     }
     for (const p of others.values()) {
       const k = Math.min(1, dt * 12);
       p.x += (p.tx - p.x) * k; p.y += (p.ty - p.y) * k;
+      walk(p.anim ||= {}, p.x, p.y, dt, p.img.height);
     }
   }
 
   function drawPlayer(p, sx, sy, isMe) {
     const w = p.img.width * cell, h = p.img.height * cell;
-    ctx.drawImage(p.img, sx - w / 2, sy - h / 2, w, h);
+    drawWalking(p.img, sx, sy, w, h, p.anim);
     ctx.font = 'bold 12px sans-serif';
     ctx.textAlign = 'center';
     ctx.lineWidth = 3; ctx.strokeStyle = '#fff';
@@ -492,6 +538,11 @@
     const tint = s => s.owner === owner ? '#2f5bea' : '#ef4444';
     ctx.fillStyle = '#22c55e';
     food.forEach(([x, y]) => ctx.fillRect(ox + x * cell, oy + y * cell, cell, cell));
+    for (const d of dust) {
+      const r = cell * (1.2 - d.life * 1.8);
+      ctx.fillStyle = `rgba(120,130,150,${d.life})`;
+      ctx.beginPath(); ctx.arc(ox + d.x * cell, oy + d.y * cell, r, 0, Math.PI * 2); ctx.fill();
+    }
     for (const s of species.values()) {
       if (s.hp <= 0) continue;
       const x = ox + s.x * cell, y = oy + s.y * cell, r = Math.max(s.img.width, s.img.height) * cell * 0.75;
@@ -506,7 +557,7 @@
       if (!s) continue;
       const k = cell * (0.5 + c.level * 0.12);   // レベルが上がると大きくなる
       const w = s.img.width * k, h = s.img.height * k, x = ox + c.x * cell, y = oy + c.y * cell;
-      ctx.drawImage(s.img, x - w / 2, y - h / 2, w, h);
+      drawWalking(s.img, x, y, w, h, c.anim);
       bar(x, y - h / 2 - 6, w, c.hp, tint(s));
     }
 
