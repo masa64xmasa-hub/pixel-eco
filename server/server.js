@@ -1,6 +1,7 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 
 const PORT = process.env.PORT || 3000;
@@ -29,7 +30,89 @@ function cleanSprite(s, max = MAX_SPRITE) {
 // --- 生態系 ---
 const species = new Map();    // id -> 種（巣を含む）
 const creatures = new Map();  // id -> 生き物
-const owners = new Map();     // 秘密キー -> 公開ID
+
+// --- アカウント ---
+const accounts = new Map();   // 名前 -> { id, name, salt, hash, kills, broken, sprite }
+const byId = new Map();
+const sessions = new Map();   // トークン -> アカウント
+const attempts = new Map();   // IP -> 直近1分の試行回数
+setInterval(() => attempts.clear(), 60000);
+
+const hashPass = (pass, salt) => new Promise((ok, ng) =>
+  crypto.scrypt(pass, salt, 32, (e, key) => e ? ng(e) : ok(key)));
+
+async function authenticate(ws, m) {
+  if (m.mode === 'token') return sessions.get(m.token) || '再ログインしてください。';
+  const n = (attempts.get(ws.ip) || 0) + 1;
+  attempts.set(ws.ip, n);
+  if (n > 10) return '試行回数が多すぎます。1分ほど待ってください。';
+  const name = typeof m.name === 'string' ? m.name.trim() : '';
+  if (name.length < 2 || name.length > 12) return '名前は2〜12文字にしてください。';
+  if (typeof m.pass !== 'string' || m.pass.length < 8 || m.pass.length > 64) return 'パスワードは8〜64文字にしてください。';
+  if (m.mode === 'register') {
+    if (accounts.has(name)) return 'その名前は使われています。';
+    if (accounts.size >= 2000) return '登録数が上限です。';
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = (await hashPass(m.pass, salt)).toString('hex');
+    if (accounts.has(name)) return 'その名前は使われています。';
+    const a = { id: nextId++, name, salt, hash, kills: 0, broken: 0, sprite: null };
+    accounts.set(name, a); byId.set(a.id, a); saveAccounts();
+    return a;
+  }
+  const a = accounts.get(name);
+  const ok = a && crypto.timingSafeEqual(await hashPass(m.pass, a.salt), Buffer.from(a.hash, 'hex'));
+  return ok ? a : '名前かパスワードが違います。';
+}
+
+async function login(ws, m) {
+  const a = await authenticate(ws, m);
+  if (ws.readyState !== 1) return;
+  if (typeof a === 'string') return ws.send(JSON.stringify({ type: 'authError', text: a }));
+  const sprite = a.sprite || cleanSprite(m.sprite);
+  if (!sprite || !isCoord(m.x) || !isCoord(m.y)) return;
+  // 同じアカウントの古い接続は切る
+  for (const [other, q] of players) if (q.owner === a.id) {
+    players.delete(other);
+    broadcast({ type: 'leave', id: q.id });
+    other.send(JSON.stringify({ type: 'kicked' }));
+    other.close();
+  }
+  const token = m.mode === 'token' ? m.token : crypto.randomBytes(24).toString('hex');
+  sessions.set(token, a);
+  const p = { owner: a.id, rally: 0, id: nextId++, name: a.name, x: m.x, y: m.y, sprite };
+  ws.send(JSON.stringify({
+    type: 'welcome', token, name: a.name, sprite, owner: a.id,
+    species: [...species.values()].map(publicSpecies),
+    pixels: Array.from(pixels, ([k, c]) => [...k.split(',').map(Number), c]),
+    players: Array.from(players.values())
+  }));
+  players.set(ws, p);
+  broadcast({ type: 'join', player: p }, ws);
+}
+
+function ranking() {
+  const rows = new Map([...accounts.values()].map(a => [a.id, { name: a.name, kills: a.kills, broken: a.broken, pop: 0, level: 0 }]));
+  for (const c of creatures.values()) if (rows.has(c.s.owner)) rows.get(c.s.owner).pop++;
+  for (const s of species.values()) if (s.nest > 0 && rows.has(s.owner)) rows.get(s.owner).level += s.level;
+  return [...rows.values()]
+    .map(r => ({ ...r, score: r.kills + r.broken * 20 + r.pop * 2 + r.level * 5 }))
+    .filter(r => r.score > 0).sort((a, b) => b.score - a.score).slice(0, 10);
+}
+setInterval(() => broadcast({ type: 'rank', list: ranking() }), 2000);
+
+function deleteSpecies(p, m) {
+  const s = species.get(m.id);
+  if (!s || s.owner !== p.owner) return;
+  for (const c of creatures.values()) if (c.s === s) creatures.delete(c.id);
+  species.delete(s.id);
+  broadcast({ type: 'extinct', id: s.id });
+  news(`${s.name} の「${s.title}」が姿を消した。`);
+}
+
+function score(ownerId, field) {
+  const a = byId.get(ownerId);
+  if (a) a[field]++;
+}
 let food = [];
 const MAX_NESTS = 3, MAX_SPECIES = 60, MAX_CREATURES = 300;
 
@@ -185,10 +268,10 @@ function tick(dt) {
     const atk = c.s.st.atk * (1 + (c.level - 1) * 0.25);
     if (enemy && c.cool <= 0 && dist(c, enemy) < 4) {
       enemy.hp -= atk; c.cool = 0.8;
-      if (enemy.hp <= 0) { creatures.delete(enemy.id); gainXp(c, 3); c.hp = Math.min(c.max, c.hp + 25); }
+      if (enemy.hp <= 0) { creatures.delete(enemy.id); score(c.s.owner, 'kills'); gainXp(c, 3); c.hp = Math.min(c.max, c.hp + 25); }
     } else if (nest && c.cool <= 0 && dist(c, nest) < 5) {
       nest.nest -= atk; c.cool = 1;
-      if (nest.nest <= 0) news(`${c.s.title} が ${nest.title} の巣を壊した！`);
+      if (nest.nest <= 0) { score(c.s.owner, 'broken'); news(`${c.s.title} が ${nest.title} の巣を壊した！`); }
     }
     const i = food.findIndex(f => dist(c, f) < 2.5);
     if (i >= 0) {
@@ -224,6 +307,70 @@ setInterval(() => {
   });
 }, 100);
 
+// --- 保存（Supabase。環境変数がなければ手元のファイル） ---
+const SB_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SB_KEY = process.env.SUPABASE_SECRET_KEY || '';
+if (!SB_URL !== !SB_KEY) { console.error('SUPABASE_URL と SUPABASE_SECRET_KEY は両方設定してください'); process.exit(1); }
+
+async function supabase(query, options = {}) {
+  const headers = { apikey: SB_KEY, 'Content-Type': 'application/json', ...options.headers };
+  if (SB_KEY.startsWith('eyJ')) headers.Authorization = `Bearer ${SB_KEY}`; // 旧 service_role キー
+  const res = await fetch(`${SB_URL}/rest/v1/pixel_eco${query}`, { ...options, headers, signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error(`Supabase ${res.status}: ${await res.text()}`);
+  return res;
+}
+const fileOf = key => path.join(__dirname, `data-${key}.json`);
+const saved = {};   // 前回保存した内容（変化がなければ書かない）
+
+async function loadKey(key) {
+  let value = null;
+  if (SB_URL) {
+    const rows = await (await supabase(`?key=eq.${key}&select=value`)).json();
+    if (rows.length) value = rows[0].value;
+  } else if (fs.existsSync(fileOf(key))) value = JSON.parse(fs.readFileSync(fileOf(key), 'utf8'));
+  return value;
+}
+
+async function saveKey(key, value) {
+  const json = JSON.stringify(value);
+  if (saved[key] === json) return;
+  if (SB_URL) await supabase('?on_conflict=key', {
+    method: 'POST',
+    headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
+    body: JSON.stringify({ key, value, updated_at: new Date().toISOString() })
+  });
+  else fs.writeFileSync(fileOf(key), json);
+  saved[key] = json;
+}
+
+let ready = false;
+let queue = Promise.resolve();   // 保存は順番に実行する
+function enqueue(job) {
+  if (ready) queue = queue.then(job).catch(e => console.error('保存に失敗:', e.message));
+  return queue;
+}
+const saveAccounts = () => enqueue(() => saveKey('accounts', [...accounts.values()]));
+const saveWorld = () => {
+  enqueue(() => saveKey('world', {
+    nextId,
+    species: [...species.values()],
+    creatures: [...creatures.values()].map(c => ({ ...c, s: c.s.id }))
+  }));
+  return enqueue(() => saveKey('pixels', [...pixels]));
+};
+
+async function loadAll() {
+  const [list, world, dots] = await Promise.all(['accounts', 'world', 'pixels'].map(loadKey));
+  for (const a of list || []) { accounts.set(a.name, a); byId.set(a.id, a); nextId = Math.max(nextId, a.id + 1); }
+  if (world) {
+    nextId = Math.max(nextId, world.nextId);
+    for (const s of world.species) species.set(s.id, s);
+    for (const c of world.creatures) if (species.has(c.s)) creatures.set(c.id, { ...c, s: species.get(c.s) });
+  }
+  for (const [k, c] of dots || []) pixels.set(k, c);
+  ready = true;
+}
+
 const server = http.createServer((req, res) => {
   if (req.url.split('?')[0] !== '/') { res.writeHead(404); return res.end(); }
   fs.readFile(path.join(__dirname, 'index.html'), (err, html) => {
@@ -245,21 +392,10 @@ function broadcast(data, except) {
 function handle(ws, m) {
   let p = players.get(ws);
 
-  if (m.type === 'hello') {
-    const sprite = cleanSprite(m.sprite);
-    if (p || !sprite || !isCoord(m.x) || !isCoord(m.y)) return;
-    if (typeof m.key !== 'string' || m.key.length > 40) return;
-    if (!owners.has(m.key)) owners.set(m.key, nextId++);
-    p = { owner: owners.get(m.key), rally: 0, id: nextId++, name: cleanName(m.name), x: m.x, y: m.y, sprite };
-    ws.send(JSON.stringify({
-      type: 'welcome',
-      owner: p.owner,
-      species: [...species.values()].map(publicSpecies),
-      pixels: Array.from(pixels, ([k, c]) => [...k.split(',').map(Number), c]),
-      players: Array.from(players.values())
-    }));
-    players.set(ws, p);
-    broadcast({ type: 'join', player: p }, ws);
+  if (m.type === 'auth') {
+    if (p || ws.busy) return;
+    ws.busy = true;
+    login(ws, m).catch(e => console.error('Auth Error:', e.message)).finally(() => ws.busy = false);
     return;
   }
   if (!p) return;
@@ -274,13 +410,16 @@ function handle(ws, m) {
   } else if (m.type === 'move' && isCoord(m.x) && isCoord(m.y)) {
     p.x = m.x; p.y = m.y;
     broadcast({ type: 'move', id: p.id, x: p.x, y: p.y }, ws);
-  } else if (m.type === 'name') {
-    p.name = cleanName(m.name);
-    broadcast({ type: 'name', id: p.id, name: p.name }, ws);
+  } else if (m.type === 'delete') {
+    deleteSpecies(p, m);
+  } else if (m.type === 'logout') {
+    for (const [t, a] of sessions) if (a.id === p.owner) sessions.delete(t);
   } else if (m.type === 'sprite') {
     const sprite = cleanSprite(m.sprite);
     if (!sprite) return;
     p.sprite = sprite;
+    const a = byId.get(p.owner);
+    if (a) a.sprite = sprite;
     broadcast({ type: 'sprite', id: p.id, sprite }, ws);
   } else if (m.type === 'draw') {
     if (!Array.isArray(m.pts) || m.pts.length > 200) return;
@@ -303,7 +442,8 @@ function handle(ws, m) {
   }
 }
 
-wss.on('connection', ws => {
+wss.on('connection', (ws, req) => {
+  ws.ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
   ws.alive = true;
   ws.windowStart = 0;
   ws.dots = 0;
@@ -330,4 +470,16 @@ setInterval(() => {
   }
 }, 30000);
 
-server.listen(PORT, () => console.log(`Pixel Eco server listening on port ${PORT}`));
+// 読み込みに失敗したら起動しない（空のデータで上書きしないため）
+loadAll().then(() => {
+  setInterval(saveAccounts, 5000);
+  setInterval(saveWorld, 30000);
+  server.listen(PORT, () => console.log(`Pixel Eco server listening on port ${PORT} (保存先: ${SB_URL ? 'Supabase' : 'ファイル'})`));
+}).catch(e => { console.error('読み込みに失敗:', e.message); process.exit(1); });
+
+// 再デプロイやスリープの直前に保存する
+process.once('SIGTERM', async () => {
+  saveAccounts();
+  await saveWorld();
+  process.exit(0);
+});
