@@ -129,12 +129,14 @@
   const species = new Map();  // id -> 種
   let creatures = new Map(), food = [], owner = 0;
   let villages = [], walls = new Map();   // 城壁 "x,y" -> Set(持ち主)
+  let wallDots = [];   // 描画用に座標へ直しておく
   function setVillages(list) {
     villages = list; walls = new Map();
     for (const v of list) for (const k of v.walls) {
       if (!walls.has(k)) walls.set(k, new Set());
       walls.get(k).add(v.owner);
     }
+    wallDots = [...walls].map(([k, owners]) => [k, ...k.split(',').map(Number), owners]);
   }
   const locked = k => walls.has(k) && !walls.get(k).has(owner);   // 他人の城壁
   const solid = (x, y) => { const k = x + ',' + y; return pixels.has(k) && !walls.get(k)?.has(owner); };
@@ -234,6 +236,8 @@
       }
       else if (m.type === 'species') addSpecies(m.species);
       else if (m.type === 'villages') setVillages(m.list);
+      else if (m.type === 'prosper') m.list.forEach(([id, level, prosper]) =>
+        Object.assign(villages.find(v => v.id === id) || {}, { level, prosper }));
       else if (m.type === 'nestOk') {
         undoStack = []; redoStack = [];   // 「戻す」で元の絵が復活しないようにする
         draft.body = draft.nest = null; draft.title = '';
@@ -335,6 +339,11 @@
 
   // ドラッグした範囲にぴったり収まる四角・丸を、すき間のない線の集まりにする
   const shaping = () => mode === 'rect' || mode === 'circle';
+  const SHAPE_MAX = 240;   // これより大きいと村にできない
+  const limitShape = p => ({
+    x: Math.max(start.x - SHAPE_MAX + 1, Math.min(start.x + SHAPE_MAX - 1, p.x)),
+    y: Math.max(start.y - SHAPE_MAX + 1, Math.min(start.y + SHAPE_MAX - 1, p.y))
+  });
   function shapeLines(a, b) {
     const x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x), y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y);
     let pts;
@@ -418,7 +427,7 @@
     pointer.clientX = e.clientX; pointer.clientY = e.clientY;
     const p = toWorld(e);
     if (painting()) stroke(last, p);
-    last = p;
+    last = shaping() ? limitShape(p) : p;
   };
   view.onpointerup = view.onpointercancel = e => {
     touches.delete(e.pointerId);
@@ -432,7 +441,7 @@
     if (!pointer || e.pointerId !== pointer.id) return;
     if (painting()) finishAction();
     else if (shaping()) {
-      const end = toWorld(e);
+      const end = limitShape(toWorld(e));
       if (e.type === 'pointerup' && (end.x !== start.x || end.y !== start.y)) {
         action = new Map(); paint(shapeLines(start, end)); finishAction();
       }
@@ -499,7 +508,9 @@
   }
   function showTarget() {
     const s = species.get(+$('target').value);
-    $('artRow').hidden = $('kindRow').hidden = !!s;
+    $('kindRow').hidden = !!s;
+    preview('bodyView', draft.body || s);
+    preview('nestView', draft.nest || (s?.nestSprite && { sprite: s.nestSprite }));
     $('del').hidden = !s;
     $('title').value = s ? s.title : draft.title || '';
     $('temper').value = s ? s.temper : 'normal';
@@ -510,17 +521,22 @@
     const select = $('target');
     const mine = mySpecies();   // 種は1人1つ。持っていれば編集だけ
     select.replaceChildren(...(mine.length ? mine.map(s => new Option(s.title + ' を編集', s.id)) : [new Option('新しい種を作る', '')]));
-    preview('bodyView', draft.body);
-    preview('nestView', draft.nest);
     showTarget();
+    if (draft.settings) {   // 絵を選ぶ前に入力していた内容を戻す
+      for (const [id, value] of Object.entries(draft.settings)) $(id).value = value;
+      draft.settings = null;
+    }
     $('dlg').showModal();
   }
-  function choose(m) { draft.title = $('title').value; $('dlg').close(); setMode(m); }
+  function choose(m) {
+    draft.settings = { title: $('title').value, temper: $('temper').value, range: $('range').value };
+    $('dlg').close(); setMode(m);
+  }
   $('nestBtn').onclick = openDialog;
   $('target').onchange = showTarget;
   $('pickBody').onclick = () => choose('nest');
   $('pickNest').onclick = () => choose('nestArt');
-  $('close').onclick = () => $('dlg').close();
+  $('close').onclick = () => { draft.body = draft.nest = null; $('dlg').close(); };
   $('del').onclick = () => {
     const s = species.get(+$('target').value);
     if (!s || !confirm(`「${s.title}」を消します。巣も生き物も元に戻せません。`)) return;
@@ -531,7 +547,13 @@
     if (!ws || ws.readyState !== 1) return $('note').textContent = 'サーバーに接続していません。';
     const settings = { title: $('title').value, temper: $('temper').value, range: $('range').value };
     const id = +$('target').value;
-    if (id) send({ type: 'edit', id, ...settings });
+    if (id) {
+      send({ type: 'edit', id, ...settings,
+        sprite: draft.body?.sprite, bodyAt: draft.body && { x: draft.body.x, y: draft.body.y },
+        nestSprite: draft.nest?.sprite, nestAt: draft.nest && { x: draft.nest.x, y: draft.nest.y } });
+      if (draft.body || draft.nest) { undoStack = []; redoStack = []; }
+      draft.body = draft.nest = null;
+    }
     else {
       if (!draft.body) return $('note').textContent = '生き物の絵を選んでください。';
       const place = draft.nest || draft.body;
@@ -746,12 +768,15 @@
 
     // 城壁のふち取り（青＝自分、赤＝他の人）
     ctx.lineWidth = 1;
-    for (const [k, owners] of walls) {
-      if (!pixels.has(k)) continue;
-      const [wx, wy] = k.split(',').map(Number), x = ox + wx * cell, y = oy + wy * cell;
-      if (x < -cell || y < -cell || x > W || y > H) continue;
-      ctx.strokeStyle = owners.has(owner) ? '#2f5bea' : '#ef4444';
-      ctx.strokeRect(x + 0.5, y + 0.5, cell - 1, cell - 1);
+    for (const mine of [true, false]) {   // 色ごとに1回の描画にまとめる
+      ctx.beginPath();
+      for (const [k, wx, wy, owners] of wallDots) {
+        const x = ox + wx * cell, y = oy + wy * cell;
+        if (owners.has(owner) !== mine || x < -cell || y < -cell || x > W || y > H || !pixels.has(k)) continue;
+        ctx.rect(x + 0.5, y + 0.5, cell - 1, cell - 1);
+      }
+      ctx.strokeStyle = mine ? '#2f5bea' : '#ef4444';
+      ctx.stroke();
     }
 
     const bar = (x, y, w, ratio, col) => {
@@ -806,11 +831,11 @@
     drawPlayer(me, ox + me.x * cell, oy + me.y * cell, true);
 
     if (shaping() && pointer) {   // 指を離す前の下書き
-      ctx.strokeStyle = color; ctx.globalAlpha = 0.45; ctx.lineWidth = size * cell; ctx.lineJoin = 'miter';
+      ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
       const at = p => [ox + (p.x + 0.5) * cell, oy + (p.y + 0.5) * cell];
       ctx.beginPath();
       shapeLines(start, last).forEach(([p], i) => i ? ctx.lineTo(...at(p)) : ctx.moveTo(...at(p)));
-      ctx.closePath(); ctx.stroke(); ctx.globalAlpha = 1;
+      ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
       ctx.fillStyle = '#1d2433'; ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
       ctx.fillText(`${Math.abs(last.x - start.x) + 1} × ${Math.abs(last.y - start.y) + 1}`, ...at(last).map((v, i) => i ? v + 22 : v));
     } else if (!painting() && pointer) {
