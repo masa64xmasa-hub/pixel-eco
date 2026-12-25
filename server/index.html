@@ -24,6 +24,13 @@
   #rally { position:fixed; right:24px; bottom:calc(40px + env(safe-area-inset-bottom)); width:84px; height:84px;
     border-radius:50%; border:2px solid var(--ink); font-weight:700; touch-action:none; }
   .sep { width:2px; align-self:stretch; background:var(--line); }
+  dialog { width:min(360px, 92vw); border:2px solid var(--ink); border-radius:12px; color:var(--ink); }
+  dialog label { display:grid; gap:2px; margin-bottom:8px; font-size:12px; }
+  dialog input, dialog select { font-size:16px; user-select:text; -webkit-user-select:text; }
+  .art { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:8px; }
+  .art canvas { width:40px; height:40px; object-fit:contain; image-rendering:pixelated; }
+  [hidden] { display:none !important; }
+  #note { font-size:12px; color:#c0262d; margin:0 0 8px; }
   #custom { width:30px; height:30px; padding:0; border:0; background:none; }
   button,input { font:inherit; font-size:13px; border:1px solid var(--line); border-radius:6px; background:#fff; color:var(--ink); padding:6px 10px; }
   button { cursor:pointer; }
@@ -51,11 +58,30 @@
   <button id="redo">進む</button>
   <span class="sep"></span>
   <button data-mode="avatar">自分の姿にする</button>
-  <button data-mode="nest">巣を作る</button>
+  <button id="nestBtn">種と巣</button>
 </div>
 <div id="under"><input id="name" maxlength="12" placeholder="なまえ" aria-label="なまえ"><span id="hint"></span><span><span id="status">ひとりで遊び中</span><br><span id="pos"></span></span></div>
 <div id="stick" aria-label="移動スティック"><div id="knob"></div></div>
 <button id="rally">集合</button>
+
+<dialog id="dlg">
+  <label>対象<select id="target"></select></label>
+  <label>種の名前<input id="title" maxlength="12" placeholder="名もなき種"></label>
+  <div class="art" id="artRow">
+    <button id="pickBody">生き物の絵を選ぶ</button><canvas id="bodyView" width="1" height="1"></canvas>
+    <button id="pickNest">巣の絵を選ぶ</button><canvas id="nestView" width="1" height="1"></canvas>
+  </div>
+  <label id="kindRow">体質（あとから変更不可）<select id="kind">
+    <option value="tough">がんじょう：体力が高く、遅い</option><option value="power">ちからもち：攻撃が高い</option>
+    <option value="swift">すばやい：足が速い</option><option value="breed">たくさん：よく増えるが弱い</option></select></label>
+  <label>性格<select id="temper">
+    <option value="normal">ふつう</option><option value="aggressive">こうげき的：遠くの敵も追う</option>
+    <option value="calm">おだやか：近づかれたら戦う</option><option value="timid">おくびょう：敵から逃げる</option></select></label>
+  <label>行動範囲<select id="range">
+    <option value="normal">ふつう</option><option value="near">巣の近く</option><option value="far">広く遠くまで</option></select></label>
+  <p id="note"></p>
+  <div class="art"><button id="save" class="on">決定</button><button id="close">閉じる</button></div>
+</dialog>
 
 <script>
 (() => {
@@ -96,7 +122,8 @@
     return c;
   }
   me.img = makeImage(me.sprite);
-  const addSpecies = s => species.set(s.id, { ...s, img: makeImage(s.sprite), hp: 0, max: 1, level: 1 });
+  const addSpecies = s => species.set(s.id, { hp: 0, max: 1, level: 1, ...species.get(s.id), ...s,
+    img: makeImage(s.sprite), home: s.nestSprite && makeImage(s.nestSprite) });
 
   // --- ピクセル ---
   function setPixel(x, y, col) {
@@ -315,24 +342,26 @@
 
   // 囲んだ絵を自分の姿、または巣にする
   function capture(a, b) {
+    const max = mode === 'nestArt' ? 40 : MAX_SPRITE;
+    const tooBig = `大きすぎます。${max}×${max}以内で囲んでください。`;
     const found = [];
     for (let y = Math.min(a.y, b.y); y <= Math.max(a.y, b.y); y++)
       for (let x = Math.min(a.x, b.x); x <= Math.max(a.x, b.x); x++) {
         const c = pixels.get(x + ',' + y);
         if (c) found.push([x, y, c]);
-        if (found.length > MAX_SPRITE * MAX_SPRITE) return say('大きすぎます。24×24以内で囲んでください。');
+        if (found.length > max * max) return say(tooBig);
       }
     if (found.length < 3) return say('3ドット以上の絵を囲んでください。');
     const xs = found.map(f => f[0]), ys = found.map(f => f[1]);
     const x0 = Math.min(...xs), y0 = Math.min(...ys);
     const w = Math.max(...xs) - x0 + 1, h = Math.max(...ys) - y0 + 1;
-    if (w > MAX_SPRITE || h > MAX_SPRITE) return say('大きすぎます。24×24以内で囲んでください。');
+    if (w > max || h > max) return say(tooBig);
     const data = new Array(w * h).fill(null);
     found.forEach(([x, y, c]) => data[(y - y0) * w + x - x0] = c);
-    if (mode === 'nest') {
-      if (!ws || ws.readyState !== 1) return say('巣を作るにはサーバーへの接続が必要です。');
-      send({ type: 'nest', x: x0 + w / 2, y: y0 + h / 2, sprite: { w, h, data } });
-      return setMode('draw');
+    if (mode === 'nest' || mode === 'nestArt') {
+      draft[mode === 'nest' ? 'body' : 'nest'] = { sprite: { w, h, data }, x: x0 + w / 2, y: y0 + h / 2 };
+      setMode('draw');
+      return openDialog();
     }
     me.sprite = { w, h, data };
     me.img = makeImage(me.sprite);
@@ -341,11 +370,57 @@
     say('姿が変わりました。');
   }
 
+  // --- 種と巣の設定 ---
+  const draft = { body: null, nest: null };
+  const mySpecies = () => [...species.values()].filter(s => s.owner === owner);
+  function preview(id, part) {
+    const c = $(id), img = part && makeImage(part.sprite);
+    c.width = img ? img.width : 1; c.height = img ? img.height : 1;
+    if (img) c.getContext('2d').drawImage(img, 0, 0);
+  }
+  function showTarget() {
+    const s = species.get(+$('target').value);
+    $('artRow').hidden = $('kindRow').hidden = !!s;
+    $('title').value = s ? s.title : draft.title || '';
+    $('temper').value = s ? s.temper : 'normal';
+    $('range').value = s ? s.range : 'normal';
+    $('note').textContent = '';
+  }
+  function openDialog() {
+    const select = $('target');
+    select.replaceChildren(new Option('新しい種を作る', ''), ...mySpecies().map(s => new Option(s.title + ' を編集', s.id)));
+    preview('bodyView', draft.body);
+    preview('nestView', draft.nest);
+    showTarget();
+    $('dlg').showModal();
+  }
+  function choose(m) { draft.title = $('title').value; $('dlg').close(); setMode(m); }
+  $('nestBtn').onclick = openDialog;
+  $('target').onchange = showTarget;
+  $('pickBody').onclick = () => choose('nest');
+  $('pickNest').onclick = () => choose('nestArt');
+  $('close').onclick = () => $('dlg').close();
+  $('save').onclick = () => {
+    if (!ws || ws.readyState !== 1) return $('note').textContent = 'サーバーに接続していません。';
+    const settings = { title: $('title').value, temper: $('temper').value, range: $('range').value };
+    const id = +$('target').value;
+    if (id) send({ type: 'edit', id, ...settings });
+    else {
+      if (!draft.body) return $('note').textContent = '生き物の絵を選んでください。';
+      const place = draft.nest || draft.body;
+      send({ type: 'nest', ...settings, kind: $('kind').value, x: place.x, y: place.y,
+        sprite: draft.body.sprite, nestSprite: draft.nest?.sprite });
+      draft.body = draft.nest = null; draft.title = '';
+    }
+    $('dlg').close();
+  };
+
   const HINTS = {
     draw: '1本指で描く／2本指で移動・拡大／2本指タップで戻す',
     erase: '1本指で消す／2本指で移動・拡大',
     avatar: '自分の姿にしたい絵を囲んでください',
-    nest: '生き物にしたい絵を囲んでください'
+    nest: '生き物にしたい絵を囲んでください（24×24まで）',
+    nestArt: '巣にしたい絵を囲んでください（40×40まで）'
   };
   let hintTimer;
   function say(text) {
@@ -399,7 +474,7 @@
     send({ type: 'name', name: me.name });
   };
   addEventListener('keydown', e => {
-    if (e.target.tagName === 'INPUT') return;
+    if (e.target.tagName === 'INPUT' || $('dlg').open) return;
     if (e.ctrlKey || e.metaKey) {
       if (e.code === 'KeyZ') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
       return;
@@ -545,12 +620,17 @@
     }
     for (const s of species.values()) {
       if (s.hp <= 0) continue;
-      const x = ox + s.x * cell, y = oy + s.y * cell, r = Math.max(s.img.width, s.img.height) * cell * 0.75;
+      const x = ox + s.x * cell, y = oy + s.y * cell;
+      const r = Math.max((s.home || s.img).width, (s.home || s.img).height) * cell * (s.home ? 0.55 : 0.75);
       ctx.strokeStyle = tint(s); ctx.lineWidth = 3;
-      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+      if (s.home) {
+        const w = s.home.width * cell, h = s.home.height * cell;
+        ctx.drawImage(s.home, x - w / 2, y - h / 2, w, h);
+      } else ctx.stroke();
       bar(x, y + r + 4, r * 2, s.hp / s.max, tint(s));
       ctx.fillStyle = tint(s); ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
-      ctx.fillText(`${s.name}の巣 Lv${s.level}`, x, y + r + 22);
+      ctx.fillText(`${s.title}（${s.name}）Lv${s.level}`, x, y + r + 22);
     }
     for (const c of creatures.values()) {
       const s = species.get(c.sid);
