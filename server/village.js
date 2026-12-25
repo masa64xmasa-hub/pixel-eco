@@ -1,6 +1,6 @@
 // 当たり判定と村（城壁で囲まれた土地）の計算
 const BODY = 1;          // 体の半径（3×3ドット。門や通路はこれ以上の幅が必要）
-const MAX_AREA = 10000;  // 村の内側の最大ドット数
+const MAX_AREA = 60000;  // 村の内側の最大ドット数
 const MIN_AREA = 80;     // これより狭い囲いは村にしない
 const WALL_DEPTH = 3;    // 内側から何ドットの厚みまでを城壁として守るか
 const TIERS = [0, 100, 300, 700, 1500];   // 繁栄度がこの値で次の段階へ
@@ -47,16 +47,18 @@ function canSee(solid, a, b) {
 }
 
 // 巣の位置から塗りつぶし、外に漏れなければ村。漏れたら null
-function findVillage(pixels, sx, sy) {
+function findVillage(pixels, sx, sy, cache = []) {
   const start = [Math.floor(sx), Math.floor(sy)];
   if (pixels.has(key(...start))) return null;
+  const known = cache.find(c => c.inside.has(key(...start)));
+  if (known) return known.village;
   const inside = new Set([key(...start)]), cells = [start], walls = new Set();
   for (let i = 0; i < cells.length; i++) {
     for (const [dx, dy] of NEAR4) {
       const x = cells[i][0] + dx, y = cells[i][1] + dy, k = key(x, y);
       if (pixels.has(k) || inside.has(k)) continue;
       inside.add(k); cells.push([x, y]);
-      if (cells.length > MAX_AREA) return null;
+      if (cells.length > MAX_AREA) { cache.push({ inside, village: null }); return null; }
     }
   }
   if (cells.length < MIN_AREA) return null;
@@ -70,7 +72,9 @@ function findVillage(pixels, sx, sy) {
     }
     edge = next;
   }
-  return { inside, cells, walls };
+  const village = { inside, cells, walls };
+  cache.push({ inside, village });
+  return village;
 }
 
 module.exports = { BODY, TIERS, TIER_NAMES, tier, hits, move, canSee, findVillage };
