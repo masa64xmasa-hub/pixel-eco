@@ -413,7 +413,9 @@
       if (!draft.body) return $('note').textContent = '生き物の絵を選んでください。';
       const place = draft.nest || draft.body;
       send({ type: 'nest', ...settings, kind: $('kind').value, x: place.x, y: place.y,
-        sprite: draft.body.sprite, nestSprite: draft.nest?.sprite });
+        sprite: draft.body.sprite, nestSprite: draft.nest?.sprite,
+        bodyAt: { x: draft.body.x, y: draft.body.y }, nestAt: draft.nest && { x: draft.nest.x, y: draft.nest.y } });
+      undoStack = []; redoStack = [];   // 「戻す」で元の絵が復活しないようにする
       draft.body = draft.nest = null; draft.title = '';
     }
     $('dlg').close();
