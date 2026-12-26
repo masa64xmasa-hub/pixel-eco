@@ -29,6 +29,8 @@
   dialog input, dialog select { font-size:16px; user-select:text; -webkit-user-select:text; }
   .art { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:8px; }
   .art canvas { width:40px; height:40px; object-fit:contain; image-rendering:pixelated; }
+  #jobs { left:50%; bottom:calc(16px + env(safe-area-inset-bottom)); transform:translateX(-50%); flex-wrap:wrap; justify-content:center; width:max-content; max-width:calc(100% - 320px); min-width:220px; }
+  #jobs b { width:100%; text-align:center; font-size:13px; }
   [hidden] { display:none !important; }
   /* ページの拡大を止める（入力欄は16px未満だとiPadが自動で拡大する） */
   html, body, body * { touch-action:none; }
@@ -58,6 +60,7 @@
 <canvas id="view"></canvas>
 
 <div class="panel" id="tools">
+  <button data-mode="select">選択</button>
   <button data-mode="draw" class="on">ペン</button>
   <button data-mode="erase">消しゴム</button>
   <button data-mode="rect">四角</button>
@@ -73,6 +76,9 @@
   <button id="redo">進む</button>
 </div>
 <div id="under"><b id="who"></b><span id="hint"></span><span><span id="status">ひとりで遊び中</span><br><span id="pos"></span></span></div>
+<div class="panel" id="jobs" hidden><b id="jobName"></b>
+  <button data-job="none">自由</button><button data-job="farmer">農民</button><button data-job="soldier">兵士</button>
+  <button data-job="builder">大工</button><button data-job="guard">衛兵</button><button id="jobClose">閉じる</button></div>
 <div id="stick" aria-label="移動スティック"><div id="knob"></div></div>
 <button id="rally">集合</button>
 <div class="panel" id="menu">
@@ -125,10 +131,11 @@
   const $ = id => document.getElementById(id);
   const view = $('view'), ctx = view.getContext('2d');
   const pixels = new Map();   // "x,y" -> color
+  const inked = new Map();    // "x,y" -> 描いた人
   const chunks = new Map();   // "cx,cy" -> canvas
   const others = new Map();   // id -> player
   const species = new Map();  // id -> 種
-  let creatures = new Map(), food = [], owner = 0;
+  let creatures = new Map(), food = [], owner = 0, gapMs = 200, lastWorld = 0;
   let villages = [], walls = new Map();   // 城壁 "x,y" -> Set(持ち主)
   let wallDots = [];   // 描画用に座標へ直しておく
   function setVillages(list) {
@@ -139,7 +146,8 @@
     }
     wallDots = [...walls].map(([k, owners]) => [k, ...k.split(',').map(Number), owners]);
   }
-  const locked = k => walls.has(k) && !walls.get(k).has(owner);   // 他人の城壁
+  // 他人の線と城壁は消せない・塗れない
+  const locked = k => (walls.has(k) && !walls.get(k).has(owner)) || (inked.has(k) && inked.get(k) !== owner);
   const solid = (x, y) => { const k = x + ',' + y; return pixels.has(k) && !walls.get(k)?.has(owner); };
   // 体（3×3）が重なる壁。サーバー側の village.js と同じ判定
   function hits(x, y) {
@@ -160,13 +168,14 @@
   }
 
   const rand = () => Math.floor(Math.random() * 301) - 150;
+  let placed = false;   // 出現位置はサーバーが決める
   const me = { name: 'プレイヤー', x: rand(), y: rand(), sprite: defaultSprite() };
   let token = '', loggedIn = false;
   try { token = localStorage.getItem('pe-token') || ''; } catch {}
   const saveToken = t => { token = t; try { localStorage.setItem('pe-token', t); } catch {} };
 
   let mode = 'draw', color = COLORS[0], cell = 8, ws = null, retry = 1000;
-  let pointer = null, last = null, start = null;
+  let pointer = null, last = null, start = null, moving = false, resume = null;
   const keys = new Set();
 
   function defaultSprite() {
@@ -186,7 +195,8 @@
     img: makeImage(s.sprite), home: s.nestSprite && makeImage(s.nestSprite) });
 
   // --- ピクセル ---
-  function setPixel(x, y, col) {
+  function setPixel(x, y, col, by = owner) {
+    if (col && by) inked.set(x + ',' + y, by); else inked.delete(x + ',' + y);
     const cx = Math.floor(x / CHUNK), cy = Math.floor(y / CHUNK), ck = cx + ',' + cy;
     if (col) pixels.set(x + ',' + y, col); else pixels.delete(x + ',' + y);
     let c = chunks.get(ck);
@@ -227,8 +237,10 @@
         saveToken(m.token); loggedIn = true; $('login').hidden = true; $('pass').value = '';
         me.name = m.name; me.sprite = m.sprite; me.img = makeImage(m.sprite);
         $('who').textContent = m.name;
-        pixels.clear(); chunks.clear(); others.clear();
-        m.pixels.forEach(([x, y, c]) => setPixel(x, y, c));
+        pixels.clear(); inked.clear(); chunks.clear(); others.clear();
+        if (m.spawn) { me.x = m.spawn.x; me.y = m.spawn.y; pan.x = pan.y = 0; }
+        placed = true;
+        m.pixels.forEach(([x, y, c, o]) => setPixel(x, y, c, o));
         m.players.forEach(addPlayer);
         owner = m.owner; species.clear(); creatures.clear();
         m.species.forEach(addSpecies);
@@ -247,15 +259,22 @@
       else if (m.type === 'news') say(m.text);
       else if (m.type === 'world') {
         m.species.forEach(([id, hp, max, level]) => Object.assign(species.get(id) || {}, { hp, max, level }));
-        creatures = new Map(m.creatures.map(([id, sid, x, y, hp, level]) => {
-          const old = creatures.get(id);
-          return [id, { sid, anim: old ? old.anim : {}, tx: x, ty: y, x: old ? old.x : x, y: old ? old.y : y, hp, level }];
+        const now = performance.now();
+        gapMs += (Math.min(600, now - lastWorld) - gapMs) * 0.2; lastWorld = now;
+        creatures = new Map(m.creatures.map(([id, sid, x, y, hp, level, job]) => {
+          const old = creatures.get(id), from = old || { x, y };
+          return [id, { sid, anim: old ? old.anim : {}, fx: from.x, fy: from.y, tx: x, ty: y, x: from.x, y: from.y, t0: now, hp, level, job }];
         }));
         food = m.food;
       }
       else if (m.type === 'join') addPlayer(m.player);
       else if (m.type === 'leave') others.delete(m.id);
-      else if (m.type === 'draw') m.pts.forEach(([x, y]) => setPixel(x, y, m.color));
+      else if (m.type === 'draw') m.pts.forEach(([x, y]) => setPixel(x, y, m.color, m.owner || 0));
+      else if (m.type === 'revert') {
+        m.pts.forEach(([x, y, c, o]) => setPixel(x, y, c, o));
+        say('他の人の線や村の中には、描いたり消したりできません。');
+      }
+      else if (m.type === 'spawn') { me.x = m.x; me.y = m.y; pan.x = pan.y = 0; }
       else {
         const p = others.get(m.id);
         if (!p) return;
@@ -279,7 +298,7 @@
     $('login').hidden = false; $('loginNote').textContent = text;
   }
   function auth(mode) {
-    send({ type: 'auth', mode, token, name: $('user').value, pass: $('pass').value, x: me.x, y: me.y, sprite: me.sprite });
+    send({ type: 'auth', mode, token, name: $('user').value, pass: $('pass').value, fresh: !placed, x: me.x, y: me.y, sprite: me.sprite });
   }
   $('loginForm').onsubmit = e => {
     e.preventDefault();
@@ -411,7 +430,9 @@
       return;
     }
     if (pointer || gesture) return;
+    if (moving && (painting() || shaping())) return say('移動中は描けません。');
     pointer = info;
+    info.sx = info.px = e.clientX; info.sy = info.py = e.clientY;
     last = start = toWorld(e);
     if (painting()) { action = new Map(); stroke(last, last); }
   };
@@ -431,6 +452,12 @@
     }
     if (!pointer || e.pointerId !== pointer.id) return;
     pointer.clientX = e.clientX; pointer.clientY = e.clientY;
+    if (mode === 'select') {   // なぞると画面移動
+      if (Math.hypot(e.clientX - pointer.sx, e.clientY - pointer.sy) > 8) pointer.dragged = true;
+      if (pointer.dragged) { pan.x -= (e.clientX - pointer.px) / cell; pan.y -= (e.clientY - pointer.py) / cell; }
+      pointer.px = e.clientX; pointer.py = e.clientY;
+      return;
+    }
     const p = toWorld(e);
     if (painting()) stroke(last, p);
     last = shaping() ? limitShape(p) : p;
@@ -447,6 +474,7 @@
     }
     if (!pointer || e.pointerId !== pointer.id) return;
     if (painting()) finishAction();
+    else if (mode === 'select') { if (e.type === 'pointerup' && !pointer.dragged) pick(e.clientX, e.clientY); }
     else if (shaping()) {
       const end = limitShape(toWorld(e));
       if (e.type === 'pointerup' && (end.x !== start.x || end.y !== start.y)) {
@@ -460,6 +488,33 @@
   view.addEventListener('lostpointercapture', e => {
     if (touches.has(e.pointerId) || pointer?.id === e.pointerId) view.onpointercancel(e);
   });
+
+  // --- 仕事の割り当て ---
+  const JOB_IDS = ['none', 'farmer', 'soldier', 'builder', 'guard'];
+  const JOB_MARK = ['', '農', '兵', '工', '衛'];
+  const JOB_TEXT = ['自由', '農民（村でエサを育てる）', '兵士（攻撃力アップ）', '大工（壁と巣を直す）', '衛兵（巣を守る）'];
+  let picked = 0;
+  function closeJobs() { picked = 0; $('jobs').hidden = true; }
+  function showJob(job) {
+    $('jobName').textContent = 'この住民の仕事：' + JOB_TEXT[job];
+    document.querySelectorAll('[data-job]').forEach(b => b.classList.toggle('on', b.dataset.job === JOB_IDS[job]));
+  }
+  function pick(sx, sy) {
+    let found = 0, best = Math.max(30, cell * 5);
+    for (const [id, c] of creatures) {
+      if (species.get(c.sid)?.owner !== owner) continue;
+      const d = Math.hypot((c.x - cam().x) * cell + innerWidth / 2 - sx, (c.y - cam().y) * cell + innerHeight / 2 - sy);
+      if (d < best) { best = d; found = id; }
+    }
+    if (!found) return closeJobs();
+    picked = found; $('jobs').hidden = false;
+    showJob(creatures.get(found).job);
+  }
+  document.querySelectorAll('[data-job]').forEach(b => b.onclick = () => {
+    send({ type: 'job', id: picked, job: b.dataset.job });
+    showJob(JOB_IDS.indexOf(b.dataset.job));
+  });
+  $('jobClose').onclick = closeJobs;
 
   // --- 勢力図 ---
   let mapOpen = false, over = 1, mapView = null, mapBuilt = 0;
@@ -706,6 +761,7 @@
   };
 
   const HINTS = {
+    select: '住民をタップで仕事を割り当て／なぞって画面移動',
     draw: '1本指で描く／2本指で移動・拡大／2本指タップで戻す',
     erase: '1本指で消す／2本指で移動・拡大',
     rect: '斜めにドラッグして四角を描く（指を離すと確定）',
@@ -721,7 +777,8 @@
     hintTimer = setTimeout(() => $('hint').textContent = HINTS[mode], 2500);
   }
   function setMode(m) {
-    mode = m;
+    mode = m; resume = null;
+    if (m !== 'select') closeJobs();
     clearTimeout(hintTimer);
     $('hint').textContent = HINTS[m];
     document.querySelectorAll('[data-mode]').forEach(b => b.classList.toggle('on', b.dataset.mode === m));
@@ -749,7 +806,7 @@
       const s = mine[homeIndex++ % mine.length];
       me.x = s.x; me.y = s.y; say(`「${s.title}」の巣へ戻りました。`);
     } else {
-      for (let i = 0; i < 100; i++) { me.x = rand(); me.y = rand(); if (!hits(me.x, me.y).length) break; }
+      send({ type: 'respawn' });
       say('別の場所へ移動しました。');
     }
     pan.x = pan.y = 0;
@@ -845,16 +902,19 @@
     let dy = has('KeyS','ArrowDown') - has('KeyW','ArrowUp');
     if (stickVec.x || stickVec.y) { dx = stickVec.x; dy = stickVec.y; }
     const len = Math.hypot(dx, dy);
+    if (!!len !== moving) {
+      moving = !!len;
+      if (moving && (painting() || shaping())) {
+        const back = mode;
+        finishAction(); pointer = null;
+        setMode('select'); resume = back;
+      } else if (!moving && resume) setMode(resume);
+    }
     const power = Math.min(1, len);   // 傾きで速さが変わる
     if (len) {
       walkTo(dx / len * power * SPEED * dt, dy / len * power * SPEED * dt);
       // 歩き出したら視点を自分に戻す
       if (!gesture) { const k = Math.min(1, dt * 8); pan.x -= pan.x * k; pan.y -= pan.y * k; }
-      // 描きながら移動した場合も線をつなぐ
-      if (pointer && painting()) {
-        const p = toWorld(pointer);
-        if (p.x !== last.x || p.y !== last.y) { stroke(last, p); last = p; }
-      }
     }
     if (now - sent > 66 && (me.x !== me.sx || me.y !== me.sy)) {
       send({ type: 'move', x: me.x, y: me.y });
@@ -864,8 +924,8 @@
     dust.forEach(d => d.life -= dt);
     dust = dust.filter(d => d.life > 0);
     for (const c of creatures.values()) {
-      const k = Math.min(1, dt * 10);
-      c.x += (c.tx - c.x) * k; c.y += (c.ty - c.y) * k;
+      const k = Math.min(1, (now - c.t0) / (gapMs * 1.15));
+      c.x = c.fx + (c.tx - c.fx) * k; c.y = c.fy + (c.ty - c.fy) * k;
       walk(c.anim, c.x, c.y, dt, species.get(c.sid)?.sprite.h * 0.7 || 4);
     }
     for (const p of others.values()) {
@@ -975,6 +1035,14 @@
       if (!seen(x, y)) continue;
       drawWalking(s.img, x, y, w, h, c.anim);
       bar(x, y - h / 2 - 6, w, c.hp, tint(s));
+      if (c.job && cell >= 3) {
+        ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#1d2433';
+        ctx.fillText(JOB_MARK[c.job], x, y - h / 2 - 10);
+      }
+      if (picked && creatures.get(picked) === c) {
+        ctx.strokeStyle = '#2f5bea'; ctx.lineWidth = 2;
+        ctx.strokeRect(x - w / 2 - 4, y - h / 2 - 4, w + 8, h + 8);
+      }
     }
 
     for (const p of others.values()) {
@@ -999,7 +1067,7 @@
       ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
       ctx.fillStyle = '#1d2433'; ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
       ctx.fillText(`${Math.abs(last.x - start.x) + 1} × ${Math.abs(last.y - start.y) + 1}`, ...at(last).map((v, i) => i ? v + 22 : v));
-    } else if (!painting() && pointer) {
+    } else if (!painting() && mode !== 'select' && pointer) {
       const x = Math.min(start.x, last.x), y = Math.min(start.y, last.y);
       ctx.strokeStyle = '#2f5bea'; ctx.lineWidth = 2; ctx.setLineDash([6, 4]);
       ctx.strokeRect(ox + x * cell, oy + y * cell,
