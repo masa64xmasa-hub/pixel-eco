@@ -4,155 +4,260 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, user-scalable=no">
 <title>Pixel Eco</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DotGothic16&display=swap">
 <style>
-  :root { --ink:#1d2433; --paper:#fbfcfe; --line:#d5dbe7; --accent:#2f5bea; }
+  /* 配色：野原の地図の上に、紺の軍議ウィンドウを置く */
+  :root {
+    --field:#e7ecd9; --navy:#1b2a4a; --navy2:#2a3d66; --edge:#0d1528; --bevel:#8ea2cf;
+    --text:#f3f6fb; --gold:#ffcc4d; --red:#d8432f; --blue:#3b6ef5;
+    --game:"DotGothic16","Hiragino Kaku Gothic ProN","Yu Gothic UI",system-ui,sans-serif;
+    --read:"Hiragino Kaku Gothic ProN","Yu Gothic UI",system-ui,sans-serif;
+    --sat:env(safe-area-inset-top); --sab:env(safe-area-inset-bottom); --sal:env(safe-area-inset-left); --sar:env(safe-area-inset-right);
+  }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
-  html,body { margin:0; height:100%; overflow:hidden; background:var(--paper); color:var(--ink);
-    font-family:"Hiragino Maru Gothic ProN","Yu Gothic UI",system-ui,sans-serif; }
-  canvas { position:fixed; inset:0; width:100%; height:100%; touch-action:none; cursor:crosshair; }
-  .panel { position:fixed; display:flex; align-items:center; gap:6px; padding:8px; background:#fff;
-    border:2px solid var(--ink); border-radius:10px; box-shadow:3px 3px 0 rgba(29,36,51,.2); }
-  html,body { user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; }
-  #tools { top:calc(8px + env(safe-area-inset-top)); left:50%; transform:translateX(-50%);
-    flex-wrap:wrap; justify-content:center; width:max-content; max-width:calc(100% - 16px); }
-  #under { position:fixed; top:var(--under, 76px); left:8px; right:8px; display:flex; flex-wrap:wrap; gap:6px;
-    justify-content:space-between; align-items:center; font-size:12px; pointer-events:none; text-shadow:0 0 4px #fff,0 0 4px #fff; }
-  #name { pointer-events:auto; user-select:text; -webkit-user-select:text; }
-  #stick { position:fixed; left:calc(24px + env(safe-area-inset-left)); bottom:calc(24px + env(safe-area-inset-bottom));
-    width:130px; height:130px; border-radius:50%; background:rgba(29,36,51,.12); border:2px solid var(--ink); touch-action:none; }
-  #knob { position:absolute; left:38px; top:38px; width:50px; height:50px; border-radius:50%; background:var(--accent); }
-  #rally { position:fixed; right:24px; bottom:calc(40px + env(safe-area-inset-bottom)); width:84px; height:84px;
-    border-radius:50%; border:2px solid var(--ink); font-weight:700; touch-action:none; }
-  .sep { width:2px; align-self:stretch; background:var(--line); }
-  dialog { width:min(360px, 92vw); border:2px solid var(--ink); border-radius:12px; color:var(--ink); }
-  dialog label { display:grid; gap:2px; margin-bottom:8px; font-size:12px; }
-  dialog input, dialog select { font-size:16px; user-select:text; -webkit-user-select:text; }
-  .art { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:8px; }
-  .art canvas { width:40px; height:40px; object-fit:contain; image-rendering:pixelated; }
-  #jobs, #war { left:50%; bottom:calc(16px + env(safe-area-inset-bottom)); transform:translateX(-50%); flex-wrap:wrap; justify-content:center; width:max-content; max-width:calc(100% - 320px); min-width:220px; }
-  #jobs b, #war b { width:100%; text-align:center; font-size:13px; }
+  html,body { margin:0; height:100%; overflow:hidden; background:var(--field); color:var(--text); font-family:var(--game);
+    user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; }
+  canvas#view { position:fixed; inset:0; width:100%; height:100%; cursor:crosshair; }
   [hidden] { display:none !important; }
-  /* ページの拡大を止める（入力欄は16px未満だとiPadが自動で拡大する） */
+  /* ページの拡大を止める */
   html, body, body * { touch-action:none; }
   dialog, dialog * { touch-action:pan-y; }
-  input, select { font-size:16px !important; }
-  #note { font-size:12px; color:#c0262d; margin:0 0 8px; }
-  #menu { right:8px; top:50%; transform:translateY(-50%); flex-direction:column; align-items:stretch; }
-  #rank { left:8px; top:50%; transform:translateY(-50%); flex-direction:column; align-items:flex-start; font-size:13px; max-width:240px; }
-  #rank ol { margin:0; padding-left:22px; }
-  #del { color:#c0262d; border-color:#c0262d; margin-right:auto; }
-  #login { position:fixed; inset:0; z-index:10; display:grid; place-items:center; padding:16px; background:rgba(29,36,51,.55); }
-  #loginForm { display:grid; gap:10px; width:min(340px,100%); padding:24px; background:#fff; border:2px solid var(--ink); border-radius:14px; }
-  #loginForm h1, #loginForm p { margin:0; text-align:center; }
-  #loginForm input { user-select:text; -webkit-user-select:text; padding:10px; }
-  #loginNote { color:#c0262d; font-size:13px; min-height:1.4em; }
-  #custom { width:30px; height:30px; padding:0; border:0; background:none; }
-  button,input { font:inherit; font-size:13px; border:1px solid var(--line); border-radius:6px; background:#fff; color:var(--ink); padding:6px 10px; }
-  button { cursor:pointer; }
-  button.on { background:var(--accent); border-color:var(--accent); color:#fff; }
-  :focus-visible { outline:3px solid var(--accent); outline-offset:1px; }
-  #name { width:110px; }
-  .sw { width:26px; height:26px; padding:0; }
-  .sw.on { border:3px solid var(--ink); transform:scale(1.15); }
-  /* --- 画面の配置 --- */
-  .panel { border-width:1.5px; box-shadow:0 3px 12px rgba(29,36,51,.14); background:rgba(255,255,255,.96); }
-  #tools { gap:4px; padding:6px; flex-wrap:nowrap; }
-  #tools button { padding:8px 11px; white-space:nowrap; }
-  #brushBtn { display:flex; align-items:center; gap:6px; }
-  #dotNow { width:20px; height:20px; border-radius:50%; background:#1d2433; border:1px solid var(--line); }
-  #brush { top:calc(70px + env(safe-area-inset-top)); left:50%; transform:translateX(-50%); flex-direction:column; width:min(320px, 92vw); z-index:5; }
+
+  /* ウィンドウ：黒い外枠と明るい内枠の二重線 */
+  .panel, dialog, #loginForm, #hint { border:2px solid var(--edge); border-radius:4px; background:var(--navy); color:var(--text);
+    box-shadow:inset 0 0 0 2px var(--bevel), 0 4px 0 rgba(13,21,40,.28); }
+  .panel { position:fixed; display:flex; gap:6px; padding:8px; }
+
+  button, input, select { font:inherit; font-size:14px; border:2px solid var(--edge); border-radius:3px; padding:6px 10px; }
+  input, select { background:#fff; color:var(--navy); font-size:16px; user-select:text; -webkit-user-select:text; }
+  button { cursor:pointer; background:var(--navy2); color:var(--text); box-shadow:inset 0 -3px 0 rgba(0,0,0,.28), inset 0 1px 0 rgba(255,255,255,.22); }
+  button:hover { filter:brightness(1.14); }
+  button:active { box-shadow:inset 0 2px 0 rgba(0,0,0,.35); transform:translateY(1px); }
+  button.on { background:var(--gold); color:var(--navy); }
+  button.danger { background:var(--red); color:#fff; }
+  :focus-visible { outline:3px solid var(--gold); outline-offset:2px; }
+  .ico { width:20px; height:20px; flex:none; fill:currentColor; shape-rendering:crispEdges; pointer-events:none; }
+  .badge { position:absolute; top:-6px; right:-4px; min-width:18px; padding:0 4px; border:2px solid var(--edge); border-radius:3px; background:var(--red); color:#fff; font-size:11px; line-height:14px; }
+
+  /* 下の指揮バー（道具） */
+  #tools { left:50%; bottom:calc(10px + var(--sab)); transform:translateX(-50%); gap:4px; padding:6px; z-index:4; }
+  #tools button, #menu > button { position:relative; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:3px; min-width:56px; height:50px; padding:4px 6px; font-size:12px; line-height:1; white-space:nowrap; }
+  .sep { width:2px; align-self:stretch; background:var(--bevel); opacity:.5; }
+  #dotNow { width:20px; height:20px; border:2px solid #fff; background:#1d2433; }
+
+  #brush { left:50%; bottom:calc(82px + var(--sab)); transform:translateX(-50%); flex-direction:column; width:min(330px, calc(100% - 12px)); padding:10px; z-index:8; }
   #palette { display:flex; flex-wrap:wrap; gap:8px; justify-content:center; }
-  #brush .row { display:flex; gap:6px; align-items:center; font-size:12px; }
-  #custom { width:100%; height:28px; }
-  #info { left:8px; top:calc(8px + env(safe-area-inset-top)); flex-direction:column; align-items:stretch; gap:4px; width:190px; font-size:13px; pointer-events:none; }
-  .ink > div { height:7px; border-radius:4px; background:var(--line); overflow:hidden; }
-  .ink i { display:block; height:100%; background:var(--accent); }
-  #hint { position:fixed; left:50%; top:calc(72px + env(safe-area-inset-top)); transform:translateX(-50%); max-width:min(520px, 90vw); width:max-content;
-    padding:5px 14px; border-radius:20px; background:rgba(29,36,51,.82); color:#fff; font-size:12px; text-align:center; pointer-events:none; }
-  #hint:empty { display:none; }
-  #menu { width:118px; }
-  #menu button { white-space:nowrap; }
-  #more { display:flex; flex-direction:column; gap:6px; border-top:1.5px solid var(--line); padding-top:6px; }
-  @media (max-width: 1000px) {   /* せまい画面では上の帯を2段に */
-    #tools { flex-wrap:wrap; max-width:calc(100% - 16px); }
-    #info { top:auto; bottom:calc(170px + env(safe-area-inset-bottom)); width:160px; }
-    #brush, #hint { top:calc(124px + env(safe-area-inset-top)); }
-  }
-  /* --- エサ・チャット・外交 --- */
-  #feed { position:fixed; right:28px; bottom:calc(136px + env(safe-area-inset-bottom)); width:76px; height:76px; border-radius:50%; border:2px solid var(--ink); font-weight:700; font-size:12px; padding:0; }
+  .sw { width:28px; height:28px; padding:0; }
+  .sw.on { outline:3px solid var(--gold); outline-offset:1px; }
+  #custom { width:100%; height:30px; padding:2px; }
   .row { display:flex; gap:6px; align-items:center; }
-  .badge { display:inline-block; min-width:16px; margin-left:4px; padding:0 4px; border-radius:8px; background:#c0262d; color:#fff; font-size:11px; line-height:16px; }
-  #chat { z-index:7; right:136px; bottom:calc(8px + env(safe-area-inset-bottom)); width:min(340px, calc(100% - 16px)); flex-direction:column; align-items:stretch; }
-  #chat .row b { flex:1; }
-  #chatLog { height:min(240px, 30vh); overflow-y:auto; font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
+  #brush .row { font-size:13px; }
+  #brush .row span { width:4em; }
+
+  /* 右上の司令メニュー */
+  #menu { top:calc(8px + var(--sat)); right:calc(8px + var(--sar)); gap:4px; padding:6px; z-index:6; }
+  #more { position:absolute; top:calc(100% + 6px); right:-2px; display:flex; flex-direction:column; gap:4px; width:150px; padding:8px; background:var(--navy); border:2px solid var(--edge); border-radius:4px; box-shadow:inset 0 0 0 2px var(--bevel), 0 4px 0 rgba(13,21,40,.28); }
+
+  /* 左上の軍勢パネル */
+  #info { top:calc(8px + var(--sat)); left:calc(8px + var(--sal)); width:232px; flex-direction:column; gap:6px; padding:10px; font-size:13px; pointer-events:none; }
+  #info button { pointer-events:auto; }
+  .head { display:flex; align-items:baseline; gap:6px; }
+  .head b { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:16px; font-weight:400; color:var(--gold); }
+  .head small { color:var(--bevel); }
+  .gauge { height:10px; border:2px solid var(--edge); background:#46557a; }
+  .gauge i { display:block; height:100%; width:0; }
+  .label { display:flex; justify-content:space-between; gap:6px; margin-bottom:2px; }
+  #baseBar { background:#5fd36a; }
+  #inkBar { background:#6fb0ff; }
+  #army { display:flex; }
+  #army i { width:auto; }
+  #armyKey { display:grid; grid-template-columns:repeat(3,1fr); gap:1px 6px; margin-top:3px; font-size:12px; }
+  #armyKey span::before { content:""; display:inline-block; width:8px; height:8px; margin-right:4px; background:var(--c); }
+  #armyKey span.zero { opacity:.45; }
+  #inkMade, #pos { color:var(--bevel); font-size:11px; }
+
+  /* 戦況図の勢力一覧 */
+  #forces { top:calc(244px + var(--sat)); left:calc(8px + var(--sal)); width:232px; flex-direction:column; gap:3px; font-size:12px; pointer-events:none; max-height:calc(100% - 420px); overflow:hidden; }
+  #forces b { font-weight:400; color:var(--gold); }
+  #forces div::before { content:""; display:inline-block; width:9px; height:9px; margin-right:6px; background:var(--c); border:1px solid #fff; }
+  #forces div { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+  /* 上の戦況の知らせ */
+  #alert { top:calc(86px + var(--sat)); left:50%; transform:translateX(-50%); align-items:center; gap:10px; width:max-content; max-width:calc(100% - 16px); padding:8px 10px 8px 14px; background:var(--red); z-index:5; }
+  #alert button { flex:none; background:#fff; color:var(--edge); }
+  #hint { position:fixed; left:50%; top:calc(140px + var(--sat)); transform:translateX(-50%); width:max-content; max-width:min(520px, 90vw); padding:7px 14px; font-size:13px; text-align:center; pointer-events:none; z-index:3; }
+  #hint:empty { display:none; }
+
+  /* 移動と号令 */
+  #stick { position:fixed; left:calc(20px + var(--sal)); bottom:calc(20px + var(--sab)); width:130px; height:130px; border-radius:50%; background:rgba(27,42,74,.22); border:3px solid var(--edge); box-shadow:inset 0 0 0 3px rgba(142,162,207,.8); }
+  #knob { position:absolute; left:37px; top:37px; width:50px; height:50px; border-radius:50%; background:var(--navy); border:3px solid var(--edge); box-shadow:inset 0 0 0 3px var(--gold); }
+  #rally, #feed { position:fixed; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:4px; border-radius:50%; padding:0; border:3px solid var(--edge); color:#fff; box-shadow:inset 0 0 0 3px rgba(255,255,255,.45), 0 5px 0 rgba(13,21,40,.3); }
+  #rally .ico, #feed .ico { width:26px; height:26px; }
+  #rally { right:calc(20px + var(--sar)); bottom:calc(22px + var(--sab)); width:88px; height:88px; background:var(--red); font-size:16px; }
+  #feed { right:calc(28px + var(--sar)); bottom:calc(124px + var(--sab)); width:72px; height:72px; background:#8a6414; font-size:12px; }
+
+  #jobs, #war { left:50%; bottom:calc(82px + var(--sab)); transform:translateX(-50%); flex-wrap:wrap; justify-content:center; width:max-content; max-width:min(440px, calc(100% - 12px)); z-index:6; }
+  #jobs b, #war b { width:100%; text-align:center; font-weight:400; color:var(--gold); }
+
+  #chat { right:calc(8px + var(--sar)); top:calc(78px + var(--sat)); width:min(330px, calc(100% - 16px)); flex-direction:column; z-index:7; }
+  #chat .row b { flex:1; font-weight:400; color:var(--gold); }
+  #chatLog { height:min(230px, 26vh); overflow-y:auto; padding:6px; background:var(--edge); font-family:var(--read); font-size:13px; line-height:1.6; overflow-wrap:anywhere; }
   #chatLog, #chatLog * { touch-action:pan-y; }
-  #chatLog .dm { color:#7c3aed; }
-  #chatText { flex:1; min-width:0; user-select:text; -webkit-user-select:text; }
-  #diplo { width:min(420px, 94vw); max-height:84vh; overflow-y:auto; font-size:13px; }
-  #diplo .row { flex-wrap:wrap; margin:6px 0; }
-  #diplo > .row b, #nations .row b, #offers .row span { flex:1; min-width:90px; }
-  #giveN, #wantN { width:80px; }
-  #trade { border-top:2px solid var(--line); margin-top:8px; padding-top:8px; }
-  /* --- スマホ（せまい画面） --- */
-  @media (max-width: 600px), (max-height: 500px) {
-    button, input { font-size:12px; }
-    #tools { top:auto; bottom:calc(6px + env(safe-area-inset-bottom)); left:6px; right:6px; transform:none; width:auto; max-width:none;
-      flex-wrap:nowrap; justify-content:safe center; overflow-x:auto; padding:5px; z-index:4; }
-    #tools, #tools * { touch-action:pan-x; }
-    #tools button { padding:11px 10px; flex:none; }
-    #info { top:calc(6px + env(safe-area-inset-top)); bottom:auto; left:6px; width:148px; padding:5px 7px; font-size:11px; gap:2px; }
-    #info #inkMade, #info #status { display:none; }
-    #menu { top:calc(6px + env(safe-area-inset-top)); right:6px; transform:none; width:auto; flex-direction:row; flex-wrap:wrap; justify-content:flex-end;
-      max-width:calc(100% - 166px); padding:4px; gap:4px; z-index:6; }
-    #menu button { padding:9px 8px; }
-    #more { position:absolute; top:calc(100% + 4px); right:0; width:130px; padding:6px; background:#fff; border:1.5px solid var(--ink); border-radius:10px; }
-    #more[hidden] { display:none; }
-    #stick { width:108px; height:108px; left:calc(10px + env(safe-area-inset-left)); bottom:calc(70px + env(safe-area-inset-bottom)); }
-    #knob { width:44px; height:44px; left:30px; top:30px; }
-    #rally { width:70px; height:70px; right:12px; bottom:calc(70px + env(safe-area-inset-bottom)); }
-    #feed { width:58px; height:58px; right:18px; bottom:calc(148px + env(safe-area-inset-bottom)); font-size:11px; }
-    #brush { top:auto; bottom:calc(68px + env(safe-area-inset-bottom)); z-index:8; }
-    #hint { top:calc(112px + env(safe-area-inset-top)); font-size:11px; }
-    #jobs, #war { bottom:calc(68px + env(safe-area-inset-bottom)); max-width:calc(100% - 12px); z-index:6; }
-    #chat { left:6px; right:6px; width:auto; bottom:calc(68px + env(safe-area-inset-bottom)); }
-    #rank { top:120px; transform:none; z-index:5; }
-  }
-  @media (max-width: 500px) {   /* 縦持ち：道具は横にすべらせず全部見せる */
-    #tools { gap:2px; padding:4px; }
-    #tools .sep { display:none; }
-    #tools button { flex:1 1 auto; padding:12px 0; min-width:0; gap:2px; justify-content:center; }
-    #dotNow { width:14px; height:14px; }
-    #info { width:140px; }
-    #menu { max-width:calc(100% - 156px); gap:3px; padding:3px; flex-wrap:nowrap; }
-    #menu button { padding:10px 4px; font-size:11px; }
-    .badge { margin-left:1px; min-width:13px; padding:0 2px; line-height:13px; font-size:9px; }
-  }
-  .agree { display:flex; gap:6px; align-items:center; font-size:12px; }
-  .link { border:0; padding:0; background:none; color:var(--accent); text-decoration:underline; }
-  #rules, #admin { width:min(440px, 94vw); max-height:84vh; overflow-y:auto; font-size:13px; line-height:1.7; z-index:20; }
-  #rules .row b, #admin > .row b { flex:1; }
-  #admin .row { flex-wrap:wrap; margin:6px 0; }
-  #admin .card { border-top:1px solid var(--line); padding:6px 0; }
-  #announceText { flex:1; min-width:0; }
   #chatLog div { cursor:pointer; }
+  #chatLog .dm { color:#d3b4ff; }
   #chatLog .acts { display:flex; gap:6px; padding:2px 0 6px; }
+  #chatText { flex:1; min-width:0; }
+  #rank { right:calc(8px + var(--sar)); top:calc(78px + var(--sat)); flex-direction:column; max-width:min(280px, calc(100% - 16px)); font-size:13px; z-index:5; }
+  #rank b { font-weight:400; color:var(--gold); }
+  #rank ol { margin:0; padding-left:22px; line-height:1.7; }
+
+  /* 作戦書（ダイアログ） */
+  dialog { width:min(380px, 94vw); max-height:86vh; overflow-y:auto; padding:16px; }
+  dialog::backdrop { background:rgba(13,21,40,.6); }
+  dialog label { display:grid; gap:3px; margin-bottom:10px; font-size:13px; }
+  .title { display:flex; align-items:center; margin:0 0 12px; padding-bottom:8px; border-bottom:2px solid var(--bevel); }
+  .title b { flex:1; font-weight:400; font-size:17px; color:var(--gold); }
+  .art { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px; }
+  .art canvas[width="1"] { display:none; }
+  .art canvas { width:44px; height:44px; object-fit:contain; image-rendering:pixelated; background:var(--field); border:2px solid var(--edge); }
+  #note { font-size:13px; color:#ffb1a3; margin:0 0 8px; }
+  #del { background:var(--red); margin-right:auto; }
+  #diplo { width:min(440px, 94vw); font-size:13px; }
+  #diplo .row { flex-wrap:wrap; margin:8px 0; }
+  #nations .row { padding-bottom:8px; border-bottom:1px solid rgba(142,162,207,.4); }
+  #nations .row b { width:100%; font-weight:400; font-size:15px; }
+  #offers .row span { flex:1; min-width:140px; }
+  #giveN, #wantN { width:84px; }
+  #trade { border-top:2px solid var(--bevel); margin-top:8px; padding-top:8px; }
+  #rules, #admin { width:min(450px, 94vw); font-family:var(--read); font-size:13px; line-height:1.7; z-index:20; }
+  #admin .row { flex-wrap:wrap; margin:6px 0; }
+  #admin .card { border-top:1px solid var(--bevel); padding:6px 0; }
+  #announceText, #userFind { flex:1; min-width:0; }
+
+  /* 出陣（ログイン） */
+  body:has(#login:not([hidden])) :is(.panel, #stick, #rally, #feed, #hint) { display:none !important; }
+  #login { position:fixed; inset:0; z-index:10; display:flex; overflow-y:auto; padding:16px; background:rgba(13,21,40,.45); }
+  #login, #login * { touch-action:pan-y; }
+  #loginForm { display:grid; gap:10px; width:min(350px,100%); margin:auto; padding:22px; }
+  #loginForm h1 { margin:0; text-align:center; font-weight:400; font-size:36px; color:var(--gold); text-shadow:3px 3px 0 var(--edge); }
+  #loginForm p { margin:0; text-align:center; font-size:13px; }
+  #castle { width:88px; height:66px; margin:0 auto; shape-rendering:crispEdges; }
+  #loginForm input:not([type=checkbox]) { padding:10px; font-family:var(--read); }
+  #loginNote { color:#ffd0c6; min-height:1.4em; }
+  #loginForm > button { height:44px; font-size:16px; }
+  .agree { display:flex; gap:8px; align-items:center; font-size:13px; }
+  .link { border:0; padding:0; background:none; color:var(--gold); text-decoration:underline; box-shadow:none; font-size:13px; }
+
+  /* 幅がせまい画面：スティックと号令は指揮バーの上へ */
+  @media (max-width: 1000px) {
+    #stick { bottom:calc(84px + var(--sab)); }
+    #rally { bottom:calc(84px + var(--sab)); }
+    #feed { bottom:calc(186px + var(--sab)); }
+  }
+  /* スマホ */
+  @media (max-width: 600px), (max-height: 500px) {
+    button, select { font-size:12px; }
+    .panel { padding:5px; }
+    #tools { bottom:calc(4px + var(--sab)); gap:2px; padding:4px; }
+    #tools button { min-width:46px; height:46px; padding:3px; font-size:11px; }
+    #menu { top:calc(4px + var(--sat)); right:calc(4px + var(--sar)); gap:3px; padding:4px; }
+    #menu > button { min-width:50px; height:44px; padding:3px; font-size:11px; }
+    #info { top:calc(4px + var(--sat)); left:calc(4px + var(--sal)); width:168px; gap:3px; padding:6px 7px; font-size:11px; }
+    .head b { font-size:13px; }
+    .gauge { height:8px; }
+    #armyKey { gap:0 3px; font-size:10px; }
+    #armyKey span::before { width:6px; height:6px; margin-right:2px; }
+    #inkMade, #pos, #status { display:none; }
+    #baseStart { padding:5px; }
+    #forces { top:calc(166px + var(--sat)); left:calc(4px + var(--sal)); width:168px; max-height:28%; font-size:10px; }
+    #stick { width:108px; height:108px; left:calc(10px + var(--sal)); bottom:calc(66px + var(--sab)); }
+    #knob { width:44px; height:44px; left:29px; top:29px; }
+    #rally { width:72px; height:72px; right:calc(10px + var(--sar)); bottom:calc(66px + var(--sab)); font-size:14px; }
+    #feed { width:60px; height:60px; right:calc(16px + var(--sar)); bottom:calc(150px + var(--sab)); font-size:10px; gap:2px; }
+    #rally .ico, #feed .ico { width:20px; height:20px; }
+    #brush, #jobs, #war { bottom:calc(64px + var(--sab)); }
+    #jobs, #war { gap:4px; }
+    #chat { left:4px; right:4px; top:auto; width:auto; bottom:calc(64px + var(--sab)); }
+    #chatLog { height:min(220px, 28vh); }
+    #alert { top:calc(174px + var(--sat)); font-size:12px; }
+    #hint { top:calc(226px + var(--sat)); font-size:11px; }
+    #rank { top:calc(58px + var(--sat)); right:4px; }
+  }
+  @media (max-width: 500px) {   /* 縦持ち：上は司令メニュー、下は指揮バーを横いっぱいに */
+    #menu { left:4px; right:4px; }
+    #menu > button { flex:1; min-width:0; height:42px; }
+    #more { top:calc(100% + 4px); }
+    #tools { left:4px; right:4px; transform:none; }
+    #tools button { flex:1; min-width:0; }
+    #tools .sep { display:none; }
+    #info { top:calc(64px + var(--sat)); }
+    #forces { top:calc(226px + var(--sat)); }
+    #alert { top:auto; bottom:calc(280px + var(--sab)); }
+    #hint { top:auto; bottom:calc(222px + var(--sab)); }
+    /* 仕事・出撃の窓を開いている間は、下の操作を隠して重ならないようにする */
+    body:has(#jobs:not([hidden]), #war:not([hidden])) :is(#stick, #rally, #feed) { visibility:hidden; }
+    #chat, #rank { z-index:7; }
+    #rank { top:calc(64px + var(--sat)); }
+  }
+  /* 横持ちのスマホ：指揮バーは左右の操作の間に置く */
+  @media (max-height: 500px) and (min-width: 700px) {
+    #stick { bottom:calc(8px + var(--sab)); }
+    #rally { bottom:calc(8px + var(--sab)); }
+    #feed { bottom:calc(92px + var(--sab)); }
+    #alert { top:calc(62px + var(--sat)); }
+    #hint { top:calc(114px + var(--sat)); }
+    #chat { left:auto; width:320px; top:calc(58px + var(--sat)); bottom:auto; }
+    #chatLog { height:min(140px, 30vh); }
+  }
+  @media (prefers-reduced-motion: reduce) { button:active { transform:none; } }
 </style>
 </head>
 <body>
 <canvas id="view"></canvas>
 
+<div class="panel" id="info">
+  <div class="head"><b id="who"></b><small id="status">ひとりで遊び中</small></div>
+  <div id="base" hidden><div class="label"><span id="baseName"></span><span id="baseRank"></span></div><div class="gauge"><i id="baseBar"></i></div></div>
+  <button id="baseStart" type="button" class="on" hidden>本陣を築く</button>
+  <div id="troops" hidden><div class="label"><span>軍勢</span><span id="armyCount"></span></div><div class="gauge" id="army"></div><div id="armyKey"></div></div>
+  <div><div class="label"><span id="inkText"></span><span id="foodText"></span></div><div class="gauge"><i id="inkBar"></i></div></div>
+  <small id="inkMade"></small>
+  <small id="pos"></small>
+</div>
+<div class="panel" id="forces" hidden></div>
+<div class="panel" id="alert" role="status" hidden><span id="alertText"></span><button id="alertBtn" type="button"></button></div>
+<div id="hint"></div>
+
+<div class="panel" id="menu">
+  <button id="mapBtn" data-icon="map">戦況図</button>
+  <button id="homeBtn" data-icon="castle">本陣へ</button>
+  <button id="diploBtn" data-icon="flags">外交<b class="badge" id="diploBadge" hidden></b></button>
+  <button id="chatBtn" data-icon="chat">チャット<b class="badge" id="chatBadge" hidden></b></button>
+  <button id="moreBtn" data-icon="menu" aria-expanded="false">メニュー</button>
+  <div id="more" hidden>
+    <button id="nestBtn">種と巣</button>
+    <button data-mode="avatar">自分の姿</button>
+    <button id="rankBtn">ランキング</button>
+    <button id="rulesBtn">ルール</button>
+    <button id="adminBtn" hidden>管理</button>
+    <button id="logout">ログアウト</button>
+  </div>
+</div>
+
 <div class="panel" id="tools">
-  <button data-mode="select">選択</button>
-  <button data-mode="draw" class="on">ペン</button>
-  <button data-mode="erase">消す</button>
-  <button data-mode="rect">四角</button>
-  <button data-mode="circle">丸</button>
-  <button data-mode="field">畑</button>
+  <button data-mode="select" data-icon="select">選択</button>
+  <button data-mode="draw" data-icon="draw" class="on">ペン</button>
+  <button data-mode="erase" data-icon="erase">消す</button>
+  <button data-mode="rect" data-icon="rect">四角</button>
+  <button data-mode="circle" data-icon="circle">丸</button>
+  <button data-mode="field" data-icon="field">畑</button>
   <span class="sep"></span>
   <button id="brushBtn" aria-expanded="false"><i id="dotNow"></i><span id="brushText">細</span></button>
   <span class="sep"></span>
-  <button id="undo">戻す</button>
-  <button id="redo">進む</button>
+  <button id="undo" data-icon="undo">戻す</button>
+  <button id="redo" data-icon="redo">進む</button>
 </div>
 <div class="panel" id="brush" hidden>
   <div id="palette"></div>
@@ -160,19 +265,13 @@
   <div class="row"><span>太さ</span><button data-size="1" class="on">細</button><button data-size="3">中</button><button data-size="7">太</button></div>
   <div class="row"><span>当たり</span><button data-ghost="" class="on">ぶつかる</button><button data-ghost="p">すり抜ける</button></div>
 </div>
-<div class="panel" id="info">
-  <div><b id="who"></b> <small id="status">ひとりで遊び中</small></div>
-  <div class="ink"><span id="inkText"></span><div><i id="inkBar"></i></div><small id="inkMade"></small></div>
-  <small id="pos"></small>
-</div>
-<div id="hint"></div>
 <div class="panel" id="chat" hidden>
   <div class="row"><b>チャット</b><select id="chatTo" aria-label="送り先"></select><button id="chatClose">閉じる</button></div>
   <div id="chatLog" role="log"></div>
   <form class="row" id="chatForm"><input id="chatText" maxlength="100" placeholder="メッセージ" autocomplete="off" enterkeyhint="send"><button class="on">送る</button></form>
 </div>
 <dialog id="rules">
-  <div class="row"><b>みんなで遊ぶためのルール</b><button id="rulesClose">閉じる</button></div>
+  <div class="title"><b>みんなで遊ぶためのルール</b><button id="rulesClose">閉じる</button></div>
   <ol>
     <li>悪口、いやがらせ、差別をしない。</li>
     <li>本名、住所、学校、電話番号、SNSのIDを書かない・聞かない。</li>
@@ -184,14 +283,14 @@
   <small>守れない場合は、発言停止、絵の削除、利用停止になることがあります。</small>
 </dialog>
 <dialog id="admin">
-  <div class="row"><b>管理</b><button id="adminClose">閉じる</button></div>
+  <div class="title"><b>管理</b><button id="adminClose">閉じる</button></div>
   <form class="row" id="announceForm"><input id="announceText" maxlength="100" placeholder="全員へのお知らせ"><button>送る</button></form>
   <b>通報</b><div id="reports"></div>
-  <b>利用者</b><input id="userFind" placeholder="名前で探す"><div id="users"></div>
+  <b>利用者</b><div class="row"><input id="userFind" placeholder="名前で探す"></div><div id="users"></div>
   <b>操作の記録</b><div id="adminLog"></div>
 </dialog>
 <dialog id="diplo">
-  <div class="row"><b>外交</b><button id="diploClose">閉じる</button></div>
+  <div class="title"><b>外交</b><button id="diploClose">閉じる</button></div>
   <div id="offers"></div>
   <div id="nations"></div>
   <form id="trade" hidden>
@@ -206,30 +305,20 @@
   <button data-job="none">自由</button><button data-job="farmer">農民</button><button data-job="soldier">兵士</button>
   <button data-job="builder">大工</button><button data-job="guard">衛兵</button><button data-job="maker">墨職人</button><button id="jobClose">閉じる</button></div>
 <div class="panel" id="war" hidden><b id="warName"></b>
-  <button id="warGo" class="on">ここを攻める</button><button id="warView">ここを見る</button><button id="warStop">攻撃をやめる</button><button id="warClose">閉じる</button></div>
+  <button id="warGo" class="danger">出撃する</button><button id="warView">ここを見る</button><button id="warStop">撤退させる</button><button id="warClose">閉じる</button></div>
 <div id="stick" aria-label="移動スティック"><div id="knob"></div></div>
-<button id="rally">集合</button>
-<button id="feed">エサやり</button>
-<div class="panel" id="menu">
-  <button id="mapBtn">地図</button>
-  <button id="homeBtn">帰る</button>
-  <button id="chatBtn">チャット<b class="badge" id="chatBadge" hidden></b></button>
-  <button id="moreBtn" aria-expanded="false">メニュー<b class="badge" id="moreBadge" hidden></b></button>
-  <div id="more" hidden>
-    <button id="rulesBtn">ルール</button>
-    <button id="adminBtn" hidden>管理</button>
-    <button id="diploBtn">外交<b class="badge" id="diploBadge" hidden></b></button>
-    <button id="nestBtn">種と巣</button>
-    <button data-mode="avatar">自分の姿</button>
-    <button id="rankBtn">ランキング</button>
-    <button id="logout">ログアウト</button>
-  </div>
-</div>
+<button id="rally" data-icon="horn">集合</button>
+<button id="feed" data-icon="rice">エサやり</button>
 <div class="panel" id="rank" hidden><b>ランキング</b><ol id="rankList"></ol><small>撃破1点・巣の破壊20点・生き物2点・巣と村のレベル5点</small></div>
 <div id="login">
   <form id="loginForm">
+    <svg id="castle" viewBox="0 0 16 12" aria-hidden="true">
+      <path fill="#d8432f" d="M8 0h4v1h1v1h-1v1H8zM7 0h1v5H7z"/>
+      <path fill="#8ea2cf" d="M1 5h1v1h1V5h1v1h1v2h1V5h1v1h1V5h2v1h1V5h1v3h1V6h1V5h1v1h1V5h1v7H1z"/>
+      <path fill="#0d1528" d="M7 9h2v3H7zM3 8h1v1H3zM12 8h1v1h-1z"/>
+    </svg>
     <h1>Pixel Eco</h1>
-    <p>描いた生き物を育てる世界</p>
+    <p>線を引いて城を築き、軍を率いて攻め落とす</p>
     <input id="user" autocomplete="username" placeholder="名前（2〜12文字）" maxlength="12">
     <input id="pass" type="password" autocomplete="current-password" placeholder="パスワード（8文字以上）" maxlength="64">
     <p id="loginNote" role="alert">接続しています…</p>
@@ -240,6 +329,7 @@
 </div>
 
 <dialog id="dlg">
+  <div class="title"><b>種と巣</b></div>
   <label>対象<select id="target"></select></label>
   <label>種の名前<input id="title" maxlength="12" placeholder="名もなき種"></label>
   <div class="art" id="artRow">
@@ -266,6 +356,45 @@
   const COLORS = ['#1d2433','#ef4444','#f97316','#eab308','#22c55e','#3b82f6','#8b5cf6','#ec4899'];
 
   const $ = id => document.getElementById(id);
+  const FONT = '"DotGothic16","Hiragino Kaku Gothic ProN","Yu Gothic UI",sans-serif';
+  const font = n => `${n}px ${FONT}`;
+  // ドット絵のアイコン（8×8）
+  const ICONS = {
+    select: '#.......|##......|###.....|####....|#####...|###.....|#..#....|...##...',
+    draw: '......##|.....###|....###.|...###..|..###...|.###....|###.....|##......',
+    erase: '....##..|...####.|..######|.#####.#|##.##.##|#...###.|##.##...|.###....',
+    rect: '########|########|##....##|##....##|##....##|##....##|########|########',
+    circle: '..####..|.##..##.|##....##|#......#|#......#|##....##|.##..##.|..####..',
+    field: '.#..#..#|###.#.##|.#.###.#|...#.#..|.#..#..#|###.#.##|.#.###.#|########',
+    undo: '..#.....|.##.....|########|.##....#|..#....#|.......#|......##|..#####.',
+    redo: '.....#..|.....##.|########|#....##.|#....#..|#.......|##......|.#####..',
+    map: '##..##..|########|#.##.###|####.#.#|#.####.#|###.####|########|..##..##',
+    castle: '#.#..#.#|###..###|.######.|.#.##.#.|.######.|.##..##.|.##..##.|########',
+    flags: '##....##|###..###|.######.|..####..|...##...|..#..#..|.#....#.|#......#',
+    chat: '.######.|########|#.#.#..#|########|.######.|..##....|.##.....|.#......',
+    menu: '########|########|........|########|########|........|########|########',
+    horn: '##......|#####...|########|########|#####...|##..#...|....#...|....#...',
+    rice: '...##...|..####..|.######.|.######.|########|##.##.##|##....##|.######.'
+  };
+  for (const b of document.querySelectorAll('[data-icon]')) {
+    const d = ICONS[b.dataset.icon].split('|').map((row, y) =>
+      [...row].map((c, x) => c === '#' ? `M${x} ${y}h1v1h-1z` : '').join('')).join('');
+    b.insertAdjacentHTML('afterbegin', `<svg class="ico" viewBox="0 0 8 8" aria-hidden="true"><path d="${d}"/></svg>`);
+  }
+  // 紺の札に白い文字。stripe は国の色
+  function plate(text, x, y, stripe) {
+    ctx.font = font(12); ctx.textAlign = 'center';
+    const w = Math.ceil(ctx.measureText(text).width) + 14, l = Math.round(x - w / 2), t = Math.round(y - 12);
+    ctx.fillStyle = 'rgba(27,42,74,.92)'; ctx.fillRect(l, t, w, 16);
+    ctx.fillStyle = stripe; ctx.fillRect(l, t + 16, w, 3);
+    ctx.fillStyle = '#fff'; ctx.fillText(text, x, y);
+  }
+  function banner(x, y, color) {   // 旗。(x, y) は根元
+    x = Math.round(x); y = Math.round(y);
+    ctx.fillStyle = '#0d1528'; ctx.fillRect(x - 1, y - 24, 3, 24); ctx.fillRect(x + 1, y - 25, 18, 13);
+    ctx.fillStyle = color; ctx.fillRect(x + 2, y - 23, 15, 9);
+    ctx.fillStyle = '#fff'; ctx.fillRect(x + 7, y - 20, 4, 3);
+  }
   const view = $('view'), ctx = view.getContext('2d');
   const pixels = new Map();   // "x,y" -> color
   const inked = new Map();    // "x,y" -> 描いた人
@@ -715,7 +844,7 @@
     diplo = d;
     if (rels !== JSON.stringify(d.nations.map(n => [n.id, n.rel]))) setVillages(villages);   // 壁の色を塗り直す
     const incoming = d.offers.filter(o => o.to === owner).length;
-    badge('diploBadge', incoming); badge('moreBadge', incoming);
+    badge('diploBadge', incoming);
     $('adminBtn').hidden = !d.admin;
     // 国の一覧
     $('offers').replaceChildren(...d.offers.map(o => {
@@ -910,10 +1039,6 @@
     }
     ctx.globalAlpha = 1;
   }
-  const label = (text, x, y, color) => {
-    ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center'; ctx.lineWidth = 3;
-    ctx.strokeStyle = '#fff'; ctx.strokeText(text, x, y); ctx.fillStyle = color; ctx.fillText(text, x, y);
-  };
   function cross(x, y, color) {
     ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.beginPath();
     ctx.moveTo(x - 9, y - 9); ctx.lineTo(x + 9, y + 9); ctx.moveTo(x + 9, y - 9); ctx.lineTo(x - 9, y + 9); ctx.stroke();
@@ -927,27 +1052,22 @@
       count.set(c.sid, (count.get(c.sid) || 0) + 1);
       dot(c.x, c.y, 2, hue(s.owner));
     }
-    let row = 0;
     for (const s of species.values()) {
-      const v = villages.find(v => v.id === s.id);
-      const rank = v ? ['集落', '村', '町', '城下町', '王都'][v.level - 1] : '野営';
-      if (s.hp > 0) {
-        dot(s.x, s.y, 6, hue(s.owner));
-        label(s.title, ox + s.x * cell, oy + s.y * cell - 10, hue(s.owner));
-      }
-      if (row < 8) label(`■ ${s.title}（${s.name}） ${rank} ${count.get(s.id) || 0}匹`, 110, 120 + row++ * 18, hue(s.owner));
+      if (s.hp <= 0) continue;
+      banner(ox + s.x * cell, oy + s.y * cell, hue(s.owner));
+      plate(s.title, ox + s.x * cell, oy + s.y * cell + 15, hue(s.owner));
     }
-    for (const p of others.values()) { dot(p.x, p.y, 4, '#1d2433'); label(p.name, ox + p.x * cell, oy + p.y * cell + 16, '#1d2433'); }
-    dot(me.x, me.y, 6, '#2f5bea'); label('現在地', ox + me.x * cell, oy + me.y * cell + 19, '#2f5bea');
+    for (const p of others.values()) { dot(p.x, p.y, 4, '#1b2a4a'); plate(p.name, ox + p.x * cell, oy + p.y * cell + 20, hue(p.owner ?? -1) || '#64748b'); }
+    dot(me.x, me.y, 7, '#fff'); dot(me.x, me.y, 5, '#3b6ef5'); plate('現在地', ox + me.x * cell, oy + me.y * cell + 34, '#ffcc4d');
   }
   // 攻撃目標（地図でも通常の画面でも表示）
   function drawTargets(ox, oy) {
     if (raid && raid.until > Date.now()) {
       const x = ox + raid.x * cell, y = oy + raid.y * cell;
-      cross(x, y, '#c0262d');
-      label(`攻撃目標　残り${Math.ceil((raid.until - Date.now()) / 1000)}秒`, x, y + 24, '#c0262d');
+      cross(x, y, '#d8432f');
+      plate('攻撃目標', x, y + 28, '#d8432f');
     }
-    if (aim && inMap()) cross(ox + aim.x * cell, oy + aim.y * cell, '#1d2433');
+    if (aim && inMap()) cross(ox + aim.x * cell, oy + aim.y * cell, '#1b2a4a');
   }
 
   // --- 攻める場所を決める ---
@@ -969,7 +1089,7 @@
     else { send({ type: 'attack', x: aim.x, y: aim.y }); say('出撃！衛兵は村に残ります（3分で引き上げ）'); }
     closeWar();
   };
-  $('warStop').onclick = () => { send({ type: 'attack', stop: true }); say('引き上げます。'); closeWar(); };
+  $('warStop').onclick = () => { send({ type: 'attack', stop: true }); say('撤退します。'); closeWar(); };
   $('warView').onclick = () => { pan.x = aim.x - me.x; pan.y = aim.y - me.y; cell = 4; closeWar(); };
   $('warClose').onclick = closeWar;
 
@@ -1285,12 +1405,7 @@
   function drawPlayer(p, sx, sy, isMe) {
     const w = p.img.width * cell, h = p.img.height * cell;
     drawWalking(p.img, sx, sy, w, h, p.anim);
-    ctx.font = 'bold 12px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.lineWidth = 3; ctx.strokeStyle = '#fff';
-    ctx.fillStyle = isMe ? '#2f5bea' : '#1d2433';
-    ctx.strokeText(p.name, sx, sy - h / 2 - 6);
-    ctx.fillText(p.name, sx, sy - h / 2 - 6);
+    plate(p.name, sx, sy - h / 2 - 8, isMe ? '#ffcc4d' : hue(p.owner ?? -1) || '#64748b');
   }
 
   const tile = document.createElement('canvas');
@@ -1302,12 +1417,20 @@
       tileGap = gap;
       tile.width = tile.height = Math.round(gap * dpr);
       const g = tile.getContext('2d');
-      g.fillStyle = '#d5dbe7'; g.fillRect(0, 0, 2 * dpr, 2 * dpr);
+      g.fillStyle = '#b9c49c'; g.fillRect(0, 0, 2 * dpr, 2 * dpr);
       gridPattern = ctx.createPattern(tile, 'repeat');
     }
     const k = gap / tile.width;
     gridPattern.setTransform(new DOMMatrix([k, 0, 0, k, ox % gap, oy % gap]));
     ctx.fillStyle = gridPattern; ctx.fillRect(0, 0, W, H);
+  }
+  function drawSectors(W, H, ox, oy) {   // 戦況図の方眼
+    let step = 500;
+    while (step * cell < 80) step *= 2;
+    ctx.fillStyle = 'rgba(27,42,74,.14)';
+    const gap = step * cell;
+    for (let x = ((ox % gap) + gap) % gap; x < W; x += gap) ctx.fillRect(Math.round(x), 0, 1, H);
+    for (let y = ((oy % gap) + gap) % gap; y < H; y += gap) ctx.fillRect(0, Math.round(y), W, 1);
   }
 
   function drawChunks(layer, W, H, ox, oy) {
@@ -1329,6 +1452,8 @@
     ctx.imageSmoothingEnabled = inMap();   // 引いたときに細い線が消えないように
 
     drawGrid(W, H, ox, oy);
+    if (inMap()) drawSectors(W, H, ox, oy);
+    hud();
 
     if (inMap()) drawLands(ox, oy);
     drawFields(W, H, ox, oy);
@@ -1340,8 +1465,9 @@
     if (inMap()) { drawMarks(W, H, ox, oy); return drawTargets(ox, oy); }
 
     const bar = (x, y, w, ratio, col) => {
-      ctx.fillStyle = '#d5dbe7'; ctx.fillRect(x - w / 2, y, w, 4);
-      ctx.fillStyle = col; ctx.fillRect(x - w / 2, y, w * ratio, 4);
+      ctx.fillStyle = '#0d1528'; ctx.fillRect(x - w / 2 - 1, y - 1, w + 2, 6);
+      ctx.fillStyle = '#c9d0e2'; ctx.fillRect(x - w / 2, y, w, 4);
+      ctx.fillStyle = col; ctx.fillRect(x - w / 2, y, w * Math.max(0, ratio), 4);
     };
     const tint = s => s.owner === owner ? '#2f5bea' : relOf(s.owner) === 'ally' ? '#16a34a' : relOf(s.owner) === 'pact' ? '#64748b' : '#ef4444';
     ctx.fillStyle = '#22c55e';
@@ -1365,11 +1491,11 @@
         const w = s.home.width * cell, h = s.home.height * cell;
         ctx.drawImage(s.home, x - w / 2, y - h / 2, w, h);
       } else ctx.stroke();
+      banner(x, y - r, tint(s));
       bar(x, y + r + 4, r * 2, s.hp / s.max, tint(s));
-      ctx.fillStyle = tint(s); ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
-      ctx.fillText(`${s.title}（${s.name}）Lv${s.level}`, x, y + r + 22);
+      plate(`${s.title}（${s.name}）Lv${s.level}`, x, y + r + 24, tint(s));
       const v = villages.find(v => v.id === s.id);
-      if (v) ctx.fillText(`${['集落', '村', '町', '城下町', '王都'][v.level - 1]}　繁栄度${v.prosper}`, x, y + r + 37);
+      if (v) plate(`${RANKS[v.level - 1]}　繁栄度${v.prosper}`, x, y + r + 44, tint(s));
     }
     for (const c of creatures.values()) {
       const s = species.get(c.sid);
@@ -1380,13 +1506,14 @@
       drawWalking(s.img, x, y, w, h, c.anim);
       bar(x, y - h / 2 - 6, w, c.hp, tint(s));
       if (c.job && cell >= 3) {
-        ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#1d2433';
-        ctx.fillText(JOB_MARK[c.job], x, y - h / 2 - 10);
+        ctx.fillStyle = JOB_COLOR[c.job]; ctx.fillRect(x - 8, y - h / 2 - 25, 16, 16);
+        ctx.font = font(12); ctx.textAlign = 'center'; ctx.fillStyle = '#fff';
+        ctx.fillText(JOB_MARK[c.job], x, y - h / 2 - 13);
       }
       if (c.carry) {   // 運んでいるエサ
         ctx.fillStyle = '#eab308'; ctx.strokeStyle = '#1d2433'; ctx.lineWidth = 1;
         ctx.fillRect(x + w / 2, y - cell, cell, cell); ctx.strokeRect(x + w / 2, y - cell, cell, cell);
-        ctx.fillStyle = '#1d2433'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'left';
+        ctx.fillStyle = '#1d2433'; ctx.font = font(11); ctx.textAlign = 'left';
         ctx.fillText(c.carry, x + w / 2 + cell + 2, y);
       }
       if (picked && creatures.get(picked) === c) {
@@ -1400,15 +1527,12 @@
       if (sx > 0 && sx < W && sy > 0 && sy < H) drawPlayer(p, sx, sy, false);
       else {
         // 画面外のプレイヤーは端に名前と距離を表示
-        const tx = Math.max(50, Math.min(W - 50, sx)), ty = Math.max(90, Math.min(H - 120, sy));
-        ctx.fillStyle = '#2f5bea';
-        ctx.font = 'bold 12px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.fillText(`● ${p.name} ${Math.round(Math.hypot(p.x - me.x, p.y - me.y))}`, tx, ty);
+        const tx = Math.max(50, Math.min(W - 50, sx)), ty = Math.max(90, Math.min(H - (W < 1000 ? 240 : 120), sy));
+        plate(`${p.name} ${Math.round(Math.hypot(p.x - me.x, p.y - me.y))}`, tx, ty, hue(p.owner ?? -1) || '#64748b');
       }
     }
     drawPlayer(me, ox + me.x * cell, oy + me.y * cell, true);
-    for (const g of gifts) label('+エサ', ox + g.x * cell, oy + g.y * cell - 20 - (1 - g.life) * 20, '#a16207');
+    for (const g of gifts) plate('+エサ', ox + g.x * cell, oy + g.y * cell - 20 - (1 - g.life) * 20, '#ffcc4d');
     drawTargets(ox, oy);
 
     if (shaping() && pointer) {   // 指を離す前の下書き
@@ -1417,7 +1541,7 @@
       ctx.beginPath();
       shapeLines(start, last).forEach(([p], i) => i ? ctx.lineTo(...at(p)) : ctx.moveTo(...at(p)));
       ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
-      ctx.fillStyle = '#1d2433'; ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center';
+      ctx.fillStyle = '#1d2433'; ctx.font = font(13); ctx.textAlign = 'center';
       ctx.fillText(`${Math.abs(last.x - start.x) + 1} × ${Math.abs(last.y - start.y) + 1}`, ...at(last).map((v, i) => i ? v + 22 : v));
     } else if (!painting() && mode !== 'select' && pointer) {
       const x = Math.min(start.x, last.x), y = Math.min(start.y, last.y);
@@ -1426,16 +1550,76 @@
         (Math.abs(last.x - start.x) + 1) * cell, (Math.abs(last.y - start.y) + 1) * cell);
       ctx.setLineDash([]);
     }
+  }
+
+  const RANKS = ['集落', '村', '町', '城下町', '王都'];
+  const JOB_COLOR = ['#c9d0e2', '#3f9d4a', '#d8432f', '#a9713a', '#3b6ef5', '#8d5bd6'];
+  const ARMY = [2, 4, 3, 1, 5, 0];   // 兵・衛・工・農・墨・自由の順に並べる
+  const armyBars = ARMY.map(j => { const i = el('i'); i.style.background = JOB_COLOR[j]; $('army').append(i); return i; });
+  const armyKeys = ARMY.map(j => { const k = el('span'); k.style.setProperty('--c', JOB_COLOR[j]); $('armyKey').append(k); return k; });
+  let alertGo = null, listed = '';
+  $('alertBtn').onclick = () => alertGo?.();
+  $('baseStart').onclick = () => openDialog();
+  function warn(text, button, go) {
+    $('alert').hidden = !text;
+    if (!text) return;
+    $('alertText').textContent = text; $('alertBtn').textContent = button; alertGo = go;
+  }
+  // 画面の数字は 1 秒に 4 回だけ書き換える
+  function hud() {
     if (performance.now() - hudAt < 250) return;
     hudAt = performance.now();
     const mine = [...species.values()].filter(s => s.owner === owner);
-    const count = [...creatures.values()].filter(c => species.get(c.sid)?.owner === owner).length;
+    const jobs = [0, 0, 0, 0, 0, 0], troops = new Map(), enemies = [];
+    for (const c of creatures.values()) {
+      const s = species.get(c.sid);
+      if (!s) continue;
+      troops.set(c.sid, (troops.get(c.sid) || 0) + 1);
+      if (s.owner === owner) jobs[c.job || 0]++;
+      else if (!['ally', 'pact'].includes(relOf(s.owner))) enemies.push(c);
+    }
+    const count = jobs.reduce((a, b) => a + b, 0);
+
+    const base = mine[0];
+    $('base').hidden = !base; $('troops').hidden = !base; $('baseStart').hidden = !!base || !loggedIn;
+    if (base) {
+      const v = villages.find(v => v.id === base.id);
+      $('baseName').textContent = base.title;
+      $('baseRank').textContent = `${v ? RANKS[v.level - 1] : '野営'} Lv${base.level}`;
+      $('baseBar').style.width = Math.max(0, Math.min(100, base.hp / base.max * 100)) + '%';
+      $('baseBar').style.background = base.hp / base.max > 0.4 ? '' : '#ff6b57';
+      $('armyCount').textContent = `${count}匹`;
+      ARMY.forEach((j, i) => {
+        armyBars[i].style.width = (count ? jobs[j] / count * 100 : 0) + '%';
+        armyKeys[i].textContent = `${JOB_MARK[j] || '自由'}${jobs[j]}`;
+        armyKeys[i].className = jobs[j] ? '' : 'zero';
+      });
+    }
     const left = Math.max(0, ink.limit - ink.used);
-    $('inkText').textContent = `墨 ${left}/${ink.limit}　エサ ${ink.food || 0}`;
+    $('inkText').textContent = `墨 ${left}/${ink.limit}`;
+    $('foodText').textContent = `エサ ${ink.food || 0}`;
     $('status').textContent = diplo.shield ? '🛡' + diplo.shield : 'オンライン';
     $('inkBar').style.width = Math.min(100, left / ink.limit * 100) + '%';
     $('inkMade').textContent = ink.made ? `住民が作った分 ${ink.made}` : '';
-    $('pos').textContent = `${others.size + 1}人　種 ${mine.length}　生き物 ${count}　(${Math.round(me.x)}, ${Math.round(me.y)})`;
+    $('pos').textContent = `${others.size + 1}人が参戦中　(${Math.round(me.x)}, ${Math.round(me.y)})`;
+
+    // 敵襲を先に知らせ、なければ出撃の残り時間
+    const hit = base && enemies.filter(c => Math.hypot(c.x - base.x, c.y - base.y) < 45).length;
+    if (hit) warn(`敵襲！「${base.title}」の近くに敵が${hit}匹`, '本陣へ', () => { me.x = base.x; me.y = base.y; pan.x = pan.y = 0; });
+    else if (raid && raid.until > Date.now()) warn(`出撃中　残り${Math.ceil((raid.until - Date.now()) / 1000)}秒`, '撤退させる',
+      () => { send({ type: 'attack', stop: true }); say('撤退します。'); });
+    else warn('');
+
+    $('forces').hidden = !inMap() || !species.size;
+    if (!$('forces').hidden) {
+      const rows = [...species.values()].sort((a, b) => (troops.get(b.id) || 0) - (troops.get(a.id) || 0)).slice(0, 8)
+        .map(s => [hue(s.owner), `${s.title}（${s.name}） ${RANKS[(villages.find(v => v.id === s.id)?.level) - 1] || '野営'} ${troops.get(s.id) || 0}匹`]);
+      const sign = rows.join();
+      if (sign !== listed) {
+        listed = sign;
+        $('forces').replaceChildren(el('b', '勢力一覧'), ...rows.map(([c, text]) => { const d = el('div', text); d.style.setProperty('--c', c); return d; }));
+      }
+    }
   }
 
   function loop(now) {
