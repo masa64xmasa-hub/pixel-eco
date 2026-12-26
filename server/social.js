@@ -2,12 +2,21 @@
 const PACT = 'pact', ALLY = 'ally';   // 不可侵条約・同盟
 const BAG_MAX = 100;                  // 持てるエサの数
 const RES = ['food', 'ink'];
+const BREAK_NOTICE = +(process.env.BREAK_SECONDS ?? 60) * 1000;   // 条約破棄の予告期間
 
-module.exports = function social({ accounts, byId, species, players, news, inkOf, changed }) {
+module.exports = function social({ accounts, byId, species, players, news, inkOf, changed, mod }) {
   const treaties = new Map();   // "小さいid:大きいid" -> PACT | ALLY
   let offers = [];              // { id, from, to, kind, give, want }
   let chat = [];                // { from, name, to, text, time }
   let nextOffer = 1;
+  const ending = new Map();     // 破棄を予告した条約 -> 効力が切れる時刻
+  setInterval(() => {
+    for (const [k, t] of ending) if (Date.now() >= t) {
+      ending.delete(k); treaties.delete(k);
+      const [a, b] = k.split(':').map(Number);
+      news(`${nameOf(a)} と ${nameOf(b)} の条約が失効した。`); changed();
+    }
+  }, 1000);
 
   const pair = (a, b) => a < b ? a + ':' + b : b + ':' + a;
   const relation = (a, b) => treaties.get(pair(a, b)) || null;
@@ -27,7 +36,9 @@ module.exports = function social({ accounts, byId, species, players, news, inkOf
     shown.delete(owner);
     return {
       type: 'diplo',
-      nations: [...shown].filter(id => byId.has(id)).map(id => ({ id, name: nameOf(id), online: online.has(id), rel: relation(owner, id) })),
+      admin: mod.isAdmin(owner), shield: mod.shield(owner),
+      nations: [...shown].filter(id => byId.has(id)).map(id => ({ id, name: nameOf(id), online: online.has(id), rel: relation(owner, id),
+        shield: mod.shield(id), blocked: mod.blocks(owner, id), ending: ending.has(pair(owner, id)) })),
       offers: offers.filter(o => o.from === owner || o.to === owner).map(o => ({ ...o, fromName: nameOf(o.from), toName: nameOf(o.to) }))
     };
   }
@@ -50,6 +61,8 @@ module.exports = function social({ accounts, byId, species, players, news, inkOf
   function propose(p, m) {
     const to = byId.get(m.to);
     if (!to || to.id === p.owner || ![PACT, ALLY, 'trade'].includes(m.kind)) return;
+    if (mod.blocks(to.id, p.owner) || mod.blocks(p.owner, to.id)) return note(p.owner, 'ブロック中の相手には提案できません。');
+    if (offers.some(o => o.from === p.owner && o.to === to.id && o.kind === m.kind)) return note(p.owner, '同じ提案の返事待ちです。');
     if (offers.filter(o => o.from === p.owner).length >= 10) return note(p.owner, '提案が多すぎます。返事を待ってください。');
     const offer = { id: nextOffer++, from: p.owner, to: to.id, kind: m.kind };
     if (m.kind === 'trade') {
@@ -80,6 +93,7 @@ module.exports = function social({ accounts, byId, species, players, news, inkOf
     offers = offers.filter(x => x !== o);
     if (m.yes && o.kind !== 'trade') {
       treaties.set(pair(o.from, o.to), o.kind);
+      ending.delete(pair(o.from, o.to));
       news(`${nameOf(o.from)} と ${nameOf(o.to)} が${label(o.kind)}を結んだ！`);
     } else note(o.from === p.owner ? o.to : o.from, `${nameOf(p.owner)}：${label(o.kind)}の提案は${m.yes ? '成立しました' : '取り下げ・お断りになりました'}。`);
     if (m.yes && o.kind === 'trade') note(o.to, '貿易が成立しました。');
@@ -88,19 +102,21 @@ module.exports = function social({ accounts, byId, species, players, news, inkOf
 
   function breakTreaty(p, m) {
     const kind = relation(p.owner, m.to);
-    if (!kind) return;
-    treaties.delete(pair(p.owner, m.to));
-    news(`${nameOf(p.owner)} が ${nameOf(m.to)} との${label(kind)}を破棄した。`);
+    if (!kind || ending.has(pair(p.owner, m.to))) return;
+    ending.set(pair(p.owner, m.to), Date.now() + BREAK_NOTICE);   // いきなりは切れない
+    news(`${nameOf(p.owner)} が ${nameOf(m.to)} との${label(kind)}の破棄を予告した（${BREAK_NOTICE / 1000}秒後）。`);
     changed();
   }
 
-  const visible = (m, owner) => !m.to || m.to === owner || m.from === owner;
+  const visible = (m, owner) => (!m.to || m.to === owner || m.from === owner) && !mod.blocks(owner, m.from);
   function say(ws, p, m) {
     const text = typeof m.text === 'string' ? m.text.trim().slice(0, 100) : '';
     const to = byId.has(m.to) ? m.to : 0;
     if (!text || Date.now() - (ws.spoke || 0) < 800) return;
     ws.spoke = Date.now();
-    const msg = { from: p.owner, name: p.name, to, toName: to ? nameOf(to) : '', text, time: ws.spoke };
+    const refusal = mod.maySpeak(ws, p, text);
+    if (refusal) return send(ws, { type: 'news', text: refusal });
+    const msg = { from: p.owner, name: p.name, to, toName: to ? nameOf(to) : '', text: mod.clean(text), time: ws.spoke };
     chat.push(msg);
     if (chat.length > 200) chat.shift();
     for (const [other, q] of players) if (visible(msg, q.owner)) send(other, { type: 'chat', msg });
@@ -108,7 +124,7 @@ module.exports = function social({ accounts, byId, species, players, news, inkOf
   }
 
   return {
-    BAG_MAX, relation, friendly, allied, stateFor,
+    BAG_MAX, relation, friendly, allied, stateFor, all: () => chat,
     history: owner => chat.filter(m => visible(m, owner)).slice(-50),
     handle(ws, p, m) {
       if (m.type === 'propose') propose(p, m);
@@ -118,9 +134,10 @@ module.exports = function social({ accounts, byId, species, players, news, inkOf
       else return false;
       return true;
     },
-    save: () => ({ treaties: [...treaties], offers, chat, nextOffer }),
+    save: () => ({ treaties: [...treaties], offers, chat, nextOffer, ending: [...ending] }),
     load(data) {
       for (const [k, v] of data?.treaties || []) treaties.set(k, v);
+      for (const [k, t] of data?.ending || []) ending.set(k, t);
       offers = data?.offers || []; chat = data?.chat || []; nextOffer = data?.nextOffer || 1;
     }
   };

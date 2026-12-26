@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const V = require('./village');
 const makeSocial = require('./social');
+const makeModeration = require('./moderation');
 
 const PORT = process.env.PORT || 3000;
 const LIMIT = 1000000;          // 座標の上限（実質無限）
@@ -63,6 +64,7 @@ const isColor = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
 const isCoord = v => Number.isFinite(v) && Math.abs(v) <= LIMIT;
 const isCell = v => Number.isInteger(v) && Math.abs(v) <= LIMIT + 100000;
 const cleanName = n => (typeof n === 'string' && n.trim().slice(0, 12)) || 'プレイヤー';
+
 
 function cleanSprite(s, max = MAX_SPRITE) {
   if (!s || !Number.isInteger(s.w) || !Number.isInteger(s.h)) return null;
@@ -280,7 +282,7 @@ setInterval(updateVillages, 1000);
 // 敵の生き物が壁をかじる。村の段階が高いほど壊れにくい
 function damageWall(k, atk, by) {
   // 条約を結んでいる国の壁は壊さない
-  if (social.friendly(by, pixelOwner.get(k)) || [...wallOwners.get(k) || []].some(o => social.friendly(by, o))) return;
+  if (peaceful(by, pixelOwner.get(k)) || [...wallOwners.get(k) || []].some(o => peaceful(by, o))) return;
   let level = 0;
   for (const [id, v] of villages) if (v.walls.has(k)) level = Math.max(level, V.tier(species.get(id)?.prosper || 0));
   const d = (wallDamage.get(k) || 0) + atk;
@@ -313,10 +315,13 @@ async function authenticate(ws, m) {
   if (m.mode === 'register') {
     if (accounts.has(name)) return 'その名前は使われています。';
     if (accounts.size >= 2000) return '登録数が上限です。';
+    if (m.agree !== true) return 'ルールへの同意が必要です。';
+    const refused = mod.checkRegister(ws, name);
+    if (refused) return refused;
     const salt = crypto.randomBytes(16).toString('hex');
     const hash = (await hashPass(m.pass, salt)).toString('hex');
     if (accounts.has(name)) return 'その名前は使われています。';
-    const a = { id: nextId++, name, salt, hash, kills: 0, broken: 0, sprite: null };
+    const a = { id: nextId++, created: Date.now(), name, salt, hash, kills: 0, broken: 0, sprite: null };
     accounts.set(name, a); byId.set(a.id, a); saveAccounts();
     return a;
   }
@@ -328,7 +333,9 @@ async function authenticate(ws, m) {
 async function login(ws, m) {
   const a = await authenticate(ws, m);
   if (ws.readyState !== 1) return;
-  if (typeof a === 'string') return ws.send(JSON.stringify({ type: 'authError', text: a }));
+  const stop = typeof a === 'string' ? a : mod.banned(a);
+  if (stop) return ws.send(JSON.stringify({ type: 'authError', text: stop }));
+  mod.saw(a, ws);
   const sprite = a.sprite || cleanSprite(m.sprite);
   if (!sprite || !isCoord(m.x) || !isCoord(m.y)) return;
   // 同じアカウントの古い接続は切る
@@ -364,7 +371,29 @@ async function login(ws, m) {
 
 // --- 国交とチャット ---
 const social = makeSocial({ accounts, byId, species, players, news: text => news(text), inkOf: id => inkOf(id),
+  changed: () => { saveAccounts(); saveWorld(); }, mod: { isAdmin: id => mod.isAdmin(id), shield: id => mod.shield(id),
+    blocks: (a, b) => mod.blocks(a, b), maySpeak: (...x) => mod.maySpeak(...x), clean: t => mod.clean(t) } });
+const mod = makeModeration({ accounts, byId, players, news: text => news(text), purge: id => purge(id),
   changed: () => { saveAccounts(); saveWorld(); } });
+// 攻撃してはいけない組み合わせ（条約中、またはどちらかが保護中）
+const peaceful = (a, b) => social.friendly(a, b) || !!mod.shield(a) || !!mod.shield(b);
+// 荒らしの後始末：その人の絵・畑・種をまとめて消す
+function purge(owner) {
+  const gone = [];
+  for (const [k, o] of [...pixelOwner]) if (o === owner) { pixels.delete(k); pixelOwner.delete(k); gone.push(k.split(',').map(Number)); }
+  for (let i = 0; i < gone.length; i += 200) broadcast({ type: 'draw', pts: gone.slice(i, i + 200), color: null });
+  for (const [k, w] of broken) if (w.owner === owner) broken.delete(k);
+  for (const [id, f] of fields) if (f.owner === owner) fields.delete(id);
+  for (const s of species.values()) if (s.owner === owner) {
+    for (const c of creatures.values()) if (c.s === s) creatures.delete(c.id);
+    species.delete(s.id); broadcast({ type: 'extinct', id: s.id });
+  }
+  broadcast({ type: 'fields', list: publicFields() });
+  dirty = true;
+}
+// 他の人の巣のすぐそばには描けない（閉じ込めや落書きを防ぐ）
+const NEST_SPACE = 15;
+const nearNest = (x, y, owner) => [...species.values()].some(s => s.owner !== owner && s.nest > 0 && !social.allied(owner, s.owner) && Math.hypot(x - s.x, y - s.y) < NEST_SPACE);
 setInterval(() => {
   for (const [ws, p] of players) {
     const msg = JSON.stringify(social.stateFor(p.owner));
@@ -414,7 +443,7 @@ const TYPES = {            // 体質（作成時のみ）
 const TEMPERS = { aggressive: 35, normal: 20, calm: 5, timid: 15 };  // 敵に気づく距離
 const RANGES = { near: 20, normal: 40, far: 90 };                     // 行動範囲
 const pick = (table, key, fallback) => Object.hasOwn(table, key) ? key : fallback;
-const cleanTitle = t => (typeof t === 'string' && t.trim().slice(0, 12)) || '名もなき種';
+const cleanTitle = t => (typeof t === 'string' && mod.clean(t.trim().slice(0, 12))) || '名もなき種';
 
 function editSpecies(p, m) {
   const s = species.get(m.id);
@@ -565,11 +594,11 @@ function tick(dt) {
     }
     for (const o of creatures.values()) {
       const d = dist(c, o);
-      if (!social.friendly(c.s.owner, o.s.owner) && d < best && V.canSee(solid, c, o)) { enemy = o; best = d; }
+      if (d < best && !peaceful(c.s.owner, o.s.owner) && V.canSee(solid, c, o)) { enemy = o; best = d; }
     }
     // おだやか・おくびょうは、集合中でなければ巣を襲わない
     if (!enemy && (leader || raid || temper === 'normal' || temper === 'aggressive')) for (const s of species.values()) {
-      if (!social.friendly(c.s.owner, s.owner) && s.nest > 0 && dist(c, s) < (raid ? 45 : temper === 'aggressive' ? 35 : 20)) { nest = s; break; }
+      if (!peaceful(c.s.owner, s.owner) && s.nest > 0 && dist(c, s) < (raid ? 45 : temper === 'aggressive' ? 35 : 20)) { nest = s; break; }
     }
     if (!enemy && !nest) {
       best = atHome ? 60 : 25;
@@ -760,7 +789,8 @@ const saveWorld = () => {
     creatures: [...creatures.values()].map(c => ({ ...c, s: c.s.id })),
     broken: [...broken],
     fields: [...fields.values()],
-    social: social.save()
+    social: social.save(),
+    moderation: mod.save()
   }));
   return enqueue(async () => {
     if (!pixelsChanged) return;
@@ -779,6 +809,7 @@ async function loadAll() {
     for (const [k, w] of world.broken || []) broken.set(k, w);
     for (const f of world.fields || []) fields.set(f.id, f);
     social.load(world.social);
+    mod.load(world.moderation);
     for (const c of world.creatures) if (species.has(c.s)) creatures.set(c.id, { ...c, s: species.get(c.s) });
   }
   for (const [k, c, o] of dots || []) { pixels.set(k, c); if (o) pixelOwner.set(k, o); }
@@ -804,6 +835,7 @@ function broadcast(data, except) {
 }
 
 function handle(ws, m) {
+  if (mod.flood(ws)) return;
   let p = players.get(ws);
 
   if (m.type === 'auth') {
@@ -813,6 +845,7 @@ function handle(ws, m) {
     return;
   }
   if (!p) return;
+  if (mod.handle(ws, p, m, () => social.all())) return;
 
   if (m.type === 'nest') {
     const error = createNest(p, m);
@@ -828,6 +861,10 @@ function handle(ws, m) {
     const mine = [...species.values()].filter(s => s.owner === p.owner);
     if (!m.stop && (!isCoord(m.x) || !isCoord(m.y) || !mine.length)) return;
     // 遠いほど、行き着くまでの時間を足す
+    if (!m.stop) {   // 出撃すると初心者保護は終わる
+      const a = byId.get(p.owner);
+      if (mod.shield(p.owner) === '初心者保護') { a.fought = true; saveAccounts(); }
+    }
     for (const s of mine) s.attack = m.stop ? null : { x: m.x, y: m.y, until: Date.now() + ATTACK_TIME + dist(s, m) / Math.max(5, s.st.speed * 2) * 1000 };
     ws.send(JSON.stringify({ type: 'attack', at: mine[0]?.attack || null }));
   } else if (m.type === 'feed') {
@@ -844,8 +881,10 @@ function handle(ws, m) {
   } else if (m.type === 'rally') {
     p.rally = Date.now() + 10000;
   } else if (m.type === 'move' && isCoord(m.x) && isCoord(m.y)) {
+    // 瞬間移動した直後は拾えない
+    const near = Math.abs(m.x - p.x) < 12 && Math.abs(m.y - p.y) < 12;
     p.x = m.x; p.y = m.y;
-    pickUp(p);
+    if (near) pickUp(p);
     broadcast({ type: 'move', id: p.id, x: p.x, y: p.y }, ws);
   } else if (m.type === 'delete') {
     deleteSpecies(p, m);
@@ -863,6 +902,7 @@ function handle(ws, m) {
   } else if (m.type === 'draw') {
     if (!Array.isArray(m.pts) || m.pts.length > 200) return;
     if (m.color !== null && !isInk(m.color)) return;
+    if (mod.frozen(p.owner)) return ws.send(JSON.stringify({ type: 'revert', frozen: true, pts: m.pts.filter(Array.isArray).map(([x, y]) => [x, y, pixels.get(x + ',' + y) || null, pixelOwner.get(x + ',' + y) || 0]) }));
     const now = Date.now();
     if (now - ws.windowStart > 1000) { ws.windowStart = now; ws.dots = 0; }
     ws.dots += m.pts.length;
@@ -876,7 +916,7 @@ function handle(ws, m) {
       const key = pt[0] + ',' + pt[1];
       // 他人の線は消せない・塗れない。他人の村の中には描けない
       const holder = pixelOwner.get(key);
-      if (locked(key, p.owner) || (holder && holder !== p.owner) || (m.color !== null && insideOther(key, p.owner))) {
+      if (locked(key, p.owner) || (holder && holder !== p.owner) || (m.color !== null && (insideOther(key, p.owner) || nearNest(pt[0], pt[1], p.owner)))) {
         rejected.push([pt[0], pt[1], pixels.get(key) || null, holder || 0]);
         continue;
       }
@@ -901,7 +941,9 @@ function handle(ws, m) {
 }
 
 wss.on('connection', (ws, req) => {
-  ws.ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',').pop().trim();
+  // Renderでは前に中継サーバーが入るので、利用者のIPは CF-Connecting-IP か X-Forwarded-For の先頭
+  ws.ip = String(req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim();
+  mod.connect(ws);
   ws.alive = true;
   ws.windowStart = 0;
   ws.dots = 0;
@@ -915,6 +957,7 @@ wss.on('connection', (ws, req) => {
     const p = players.get(ws);
     if (!p) return;
     players.delete(ws);
+    mod.left(p.owner);
     broadcast({ type: 'leave', id: p.id });
   });
 });

@@ -127,6 +127,15 @@
     #menu button { padding:10px 4px; font-size:11px; }
     .badge { margin-left:1px; min-width:13px; padding:0 2px; line-height:13px; font-size:9px; }
   }
+  .agree { display:flex; gap:6px; align-items:center; font-size:12px; }
+  .link { border:0; padding:0; background:none; color:var(--accent); text-decoration:underline; }
+  #rules, #admin { width:min(440px, 94vw); max-height:84vh; overflow-y:auto; font-size:13px; line-height:1.7; z-index:20; }
+  #rules .row b, #admin > .row b { flex:1; }
+  #admin .row { flex-wrap:wrap; margin:6px 0; }
+  #admin .card { border-top:1px solid var(--line); padding:6px 0; }
+  #announceText { flex:1; min-width:0; }
+  #chatLog div { cursor:pointer; }
+  #chatLog .acts { display:flex; gap:6px; padding:2px 0 6px; }
 </style>
 </head>
 <body>
@@ -162,6 +171,25 @@
   <div id="chatLog" role="log"></div>
   <form class="row" id="chatForm"><input id="chatText" maxlength="100" placeholder="メッセージ" autocomplete="off" enterkeyhint="send"><button class="on">送る</button></form>
 </div>
+<dialog id="rules">
+  <div class="row"><b>みんなで遊ぶためのルール</b><button id="rulesClose">閉じる</button></div>
+  <ol>
+    <li>悪口、いやがらせ、差別をしない。</li>
+    <li>本名、住所、学校、電話番号、SNSのIDを書かない・聞かない。</li>
+    <li>いやらしい絵や、こわい絵・言葉を描かない。</li>
+    <li>他の人の場所で落書きをしたり、閉じ込めたりしない。</li>
+    <li>アカウントをいくつも作らない。</li>
+    <li>困ったら「ブロック」と「通報」を使う。</li>
+  </ol>
+  <small>守れない場合は、発言停止、絵の削除、利用停止になることがあります。</small>
+</dialog>
+<dialog id="admin">
+  <div class="row"><b>管理</b><button id="adminClose">閉じる</button></div>
+  <form class="row" id="announceForm"><input id="announceText" maxlength="100" placeholder="全員へのお知らせ"><button>送る</button></form>
+  <b>通報</b><div id="reports"></div>
+  <b>利用者</b><input id="userFind" placeholder="名前で探す"><div id="users"></div>
+  <b>操作の記録</b><div id="adminLog"></div>
+</dialog>
 <dialog id="diplo">
   <div class="row"><b>外交</b><button id="diploClose">閉じる</button></div>
   <div id="offers"></div>
@@ -188,6 +216,8 @@
   <button id="chatBtn">チャット<b class="badge" id="chatBadge" hidden></b></button>
   <button id="moreBtn" aria-expanded="false">メニュー<b class="badge" id="moreBadge" hidden></b></button>
   <div id="more" hidden>
+    <button id="rulesBtn">ルール</button>
+    <button id="adminBtn" hidden>管理</button>
     <button id="diploBtn">外交<b class="badge" id="diploBadge" hidden></b></button>
     <button id="nestBtn">種と巣</button>
     <button data-mode="avatar">自分の姿</button>
@@ -204,6 +234,7 @@
     <input id="pass" type="password" autocomplete="current-password" placeholder="パスワード（8文字以上）" maxlength="64">
     <p id="loginNote" role="alert">接続しています…</p>
     <button class="on" value="login">ログイン</button>
+    <label class="agree"><input type="checkbox" id="agree"> <span><button type="button" class="link" id="rulesLink">ルール</button>を読んで守ります</span></label>
     <button value="register">アカウントを作る</button>
   </form>
 </div>
@@ -359,7 +390,7 @@
     ws.onmessage = e => {
       const m = JSON.parse(e.data);
       if (m.type === 'authError') { saveToken(''); showLogin(m.text); }
-      else if (m.type === 'kicked') { ws.onclose = null; showLogin('別の端末でログインされました。再読み込みしてください。'); }
+      else if (m.type === 'kicked') { ws.onclose = null; showLogin(m.text || '別の端末でログインされました。再読み込みしてください。'); }
       else if (m.type === 'rank') {
         $('rankList').replaceChildren(...m.list.map(r => Object.assign(document.createElement('li'),
           { textContent: `${r.name}　${r.score}点（撃破${r.kills}・破壊${r.broken}）` })));
@@ -410,12 +441,13 @@
       else if (m.type === 'draw') m.pts.forEach(([x, y]) => setPixel(x, y, m.color, m.owner || 0));
       else if (m.type === 'revert') {
         m.pts.forEach(([x, y, c, o]) => setPixel(x, y, c, o));
-        say(m.empty ? 'インクがありません。自分の線を消すと戻ります。' : '他の人の線や村の中には、描いたり消したりできません。');
+        say(m.frozen ? '管理者により、いまは描けません。' : m.empty ? 'インクがありません。自分の線を消すと戻ります。' : '他の人の線・村の中・巣のそばには、描いたり消したりできません。');
       }
       else if (m.type === 'attack') raid = m.at;
       else if (m.type === 'fields') fields = m.list;
       else if (m.type === 'ink') ink = m;
       else if (m.type === 'diplo') setDiplo(m);
+      else if (m.type === 'adminData') showAdmin(m);
       else if (m.type === 'chat') addChat(m.msg);
       else if (m.type === 'spawn') { me.x = m.x; me.y = m.y; pan.x = pan.y = 0; }
       else {
@@ -437,15 +469,16 @@
 
   // --- ログイン ---
   function showLogin(text) {
-    loggedIn = false; pointer = null; keys.clear(); $('dlg').close(); $('diplo').close(); $('chat').hidden = true;
+    loggedIn = false; pointer = null; keys.clear(); $('dlg').close(); $('diplo').close(); $('admin').close(); $('chat').hidden = true;
     $('login').hidden = false; $('loginNote').textContent = text;
   }
   function auth(mode) {
-    send({ type: 'auth', mode, token, name: $('user').value, pass: $('pass').value, fresh: !placed, x: me.x, y: me.y, sprite: me.sprite });
+    send({ type: 'auth', mode, agree: $('agree').checked, token, name: $('user').value, pass: $('pass').value, fresh: !placed, x: me.x, y: me.y, sprite: me.sprite });
   }
   $('loginForm').onsubmit = e => {
     e.preventDefault();
     if (!ws || ws.readyState !== 1) return $('loginNote').textContent = 'サーバーに接続できていません。少し待ってください。';
+    if (e.submitter?.value === 'register' && !$('agree').checked) return $('loginNote').textContent = 'ルールを読んで、チェックを入れてください。';
     $('loginNote').textContent = '確認中…';
     auth(e.submitter?.value || 'login');
   };
@@ -683,6 +716,7 @@
     if (rels !== JSON.stringify(d.nations.map(n => [n.id, n.rel]))) setVillages(villages);   // 壁の色を塗り直す
     const incoming = d.offers.filter(o => o.to === owner).length;
     badge('diploBadge', incoming); badge('moreBadge', incoming);
+    $('adminBtn').hidden = !d.admin;
     // 国の一覧
     $('offers').replaceChildren(...d.offers.map(o => {
       const mine = o.from === owner, row = el('div', '', { className: 'row' });
@@ -694,12 +728,14 @@
     }));
     $('nations').replaceChildren(...(d.nations.length ? d.nations.map(n => {
       const row = el('div', '', { className: 'row' });
-      row.append(el('b', `${n.online ? '●' : '○'} ${n.name}${n.rel ? `（${REL[n.rel]}）` : ''}`));
+      row.append(el('b', `${n.online ? '●' : '○'} ${n.name}${n.rel ? `（${REL[n.rel]}${n.ending ? '・破棄予告中' : ''}）` : ''}${n.shield ? ` 🛡${n.shield}` : ''}`));
       if (!n.rel) row.append(act('不可侵', () => send({ type: 'propose', to: n.id, kind: 'pact' })));
       if (n.rel !== 'ally') row.append(act('同盟', () => send({ type: 'propose', to: n.id, kind: 'ally' })));
       if (n.rel) row.append(act('破棄', () => { if (confirm(`${n.name} との${REL[n.rel]}を破棄しますか？`)) send({ type: 'breakTreaty', to: n.id }); }));
       row.append(act('貿易', () => { tradeWith = n.id; $('tradeName').textContent = `${n.name} との貿易`; $('trade').hidden = false; }));
       row.append(act('話す', () => { $('diplo').close(); openChat(n.id); }));
+      row.append(act(n.blocked ? 'ブロック解除' : 'ブロック', () => send({ type: 'block', target: n.id, on: !n.blocked })));
+      row.append(act('通報', () => reportUser(n.id, n.name)));
       return row;
     }) : [el('p', 'ほかの国はまだありません。')]));
     // チャットの送り先（選んでいる相手は保つ）
@@ -710,11 +746,59 @@
   function addChat(m, old) {
     const mine = m.from === owner;
     const line = el('div', `${m.name}${m.to ? ` → ${mine ? m.toName : 'あなた'}` : ''}：${m.text}`, { className: m.to ? 'dm' : '' });
+    if (!mine) line.onclick = () => {
+      if (line.nextSibling?.className === 'acts') return line.nextSibling.remove();
+      const acts = el('div', '', { className: 'acts' });
+      acts.append(act('通報', () => { reportUser(m.from, m.name); acts.remove(); }),
+        act('ブロック', () => { send({ type: 'block', target: m.from, on: true }); acts.remove(); }));
+      line.after(acts);
+    };
     $('chatLog').append(line);
     while ($('chatLog').childElementCount > 80) $('chatLog').firstChild.remove();
     $('chatLog').scrollTop = $('chatLog').scrollHeight;
     if (!old && !mine && $('chat').hidden) { badge('chatBadge', ++unread); say(line.textContent); }
   }
+  function reportUser(id, name) {
+    const reason = prompt(`${name} を通報します。理由を書いてください。\n（今いる場所と、相手の最近の発言も送られます）`);
+    if (reason !== null) send({ type: 'report', target: id, reason });
+  }
+  // --- 管理者の画面 ---
+  let adminData = null;
+  const admin = (action, more) => send({ type: 'admin', action, ...more });
+  const sure = (text, action, target) => () => { if (confirm(text)) admin(action, { target }); };
+  function userButtons(u) {
+    return [act('発言停止10分', () => admin('mute10', { target: u.id })), act('1日', () => admin('mute1d', { target: u.id })),
+      act('描画停止1時間', () => admin('freeze', { target: u.id })), act('解除', () => admin('pardon', { target: u.id })),
+      act('切断', () => admin('kick', { target: u.id })), act('絵と種を削除', sure(`${u.name} の絵・畑・種をすべて消します。元に戻せません。`, 'purge', u.id)),
+      u.banned ? act('利用再開', () => admin('unban', { target: u.id })) : act('利用停止', sure(`${u.name} を利用停止にします。`, 'ban', u.id))];
+  }
+  const card = (title, buttons) => {
+    const box = el('div', '', { className: 'card' }), row = el('div', '', { className: 'row' });
+    row.append(...buttons); box.append(el('div', title), row);
+    return box;
+  };
+  function showUsers() {
+    const find = $('userFind').value.trim();
+    const list = (adminData?.users || []).filter(u => u.name.includes(find)).sort((a, b) => b.online - a.online).slice(0, 30);
+    $('users').replaceChildren(...list.map(u => card(`${u.online ? '●' : '○'} ${u.name}${u.banned ? '［停止中］' : ''}${u.muted ? '［発言停止］' : ''}${u.frozen ? '［描画停止］' : ''}`, userButtons(u))));
+  }
+  function showAdmin(m) {
+    adminData = m;
+    $('reports').replaceChildren(...(m.reports.length ? [...m.reports].reverse().map(r => {
+      const u = m.users.find(u => u.id === r.target) || { id: r.target, name: r.name };
+      return card(`${r.by} → ${r.name}：${r.reason || '（理由なし）'}　(${r.x}, ${r.y})${r.chat.length ? '　発言「' + r.chat.join('」「') + '」' : ''}`,
+        [act('場所を見る', () => { pan.x = r.x - me.x; pan.y = r.y - me.y; cell = 4; $('admin').close(); }, 'on'), ...userButtons(u), act('対応済み', () => admin('done', { id: r.id }))]);
+    }) : [el('p', '通報はありません。')]));
+    showUsers();
+    $('adminLog').replaceChildren(...[...m.log].reverse().map(l => el('div', `${new Date(l.time).toLocaleString('ja-JP')} ${l.by}：${l.action} ${l.target || ''}`)));
+  }
+  $('adminBtn').onclick = () => { admin('list'); $('admin').showModal(); };
+  $('adminClose').onclick = () => $('admin').close();
+  $('userFind').oninput = showUsers;
+  $('announceForm').onsubmit = e => { e.preventDefault(); admin('announce', { text: $('announceText').value }); $('announceText').value = ''; };
+  $('rulesBtn').onclick = $('rulesLink').onclick = () => $('rules').showModal();
+  $('rulesClose').onclick = () => $('rules').close();
+
   function openChat(to) {
     $('chat').hidden = false; unread = 0; badge('chatBadge', 0);
     if (to !== undefined) $('chatTo').value = to;
@@ -1092,7 +1176,7 @@
   addEventListener('wheel', e => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
 
   addEventListener('keydown', e => {
-    if (['INPUT', 'SELECT'].includes(e.target.tagName) || $('dlg').open || $('diplo').open || !loggedIn) return;
+    if (['INPUT', 'SELECT'].includes(e.target.tagName) || $('dlg').open || $('diplo').open || $('admin').open || $('rules').open || !loggedIn) return;
     if (e.ctrlKey || e.metaKey) {
       if (e.code === 'KeyZ') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
       return;
@@ -1348,6 +1432,7 @@
     const count = [...creatures.values()].filter(c => species.get(c.sid)?.owner === owner).length;
     const left = Math.max(0, ink.limit - ink.used);
     $('inkText').textContent = `墨 ${left}/${ink.limit}　エサ ${ink.food || 0}`;
+    $('status').textContent = diplo.shield ? '🛡' + diplo.shield : 'オンライン';
     $('inkBar').style.width = Math.min(100, left / ink.limit * 100) + '%';
     $('inkMade').textContent = ink.made ? `住民が作った分 ${ink.made}` : '';
     $('pos').textContent = `${others.size + 1}人　種 ${mine.length}　生き物 ${count}　(${Math.round(me.x)}, ${Math.round(me.y)})`;
