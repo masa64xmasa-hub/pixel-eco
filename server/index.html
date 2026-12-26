@@ -29,8 +29,8 @@
   dialog input, dialog select { font-size:16px; user-select:text; -webkit-user-select:text; }
   .art { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:8px; }
   .art canvas { width:40px; height:40px; object-fit:contain; image-rendering:pixelated; }
-  #jobs { left:50%; bottom:calc(16px + env(safe-area-inset-bottom)); transform:translateX(-50%); flex-wrap:wrap; justify-content:center; width:max-content; max-width:calc(100% - 320px); min-width:220px; }
-  #jobs b { width:100%; text-align:center; font-size:13px; }
+  #jobs, #war { left:50%; bottom:calc(16px + env(safe-area-inset-bottom)); transform:translateX(-50%); flex-wrap:wrap; justify-content:center; width:max-content; max-width:calc(100% - 320px); min-width:220px; }
+  #jobs b, #war b { width:100%; text-align:center; font-size:13px; }
   [hidden] { display:none !important; }
   /* ページの拡大を止める（入力欄は16px未満だとiPadが自動で拡大する） */
   html, body, body * { touch-action:none; }
@@ -79,6 +79,8 @@
 <div class="panel" id="jobs" hidden><b id="jobName"></b>
   <button data-job="none">自由</button><button data-job="farmer">農民</button><button data-job="soldier">兵士</button>
   <button data-job="builder">大工</button><button data-job="guard">衛兵</button><button id="jobClose">閉じる</button></div>
+<div class="panel" id="war" hidden><b id="warName"></b>
+  <button id="warGo" class="on">ここを攻める</button><button id="warView">ここを見る</button><button id="warStop">攻撃をやめる</button><button id="warClose">閉じる</button></div>
 <div id="stick" aria-label="移動スティック"><div id="knob"></div></div>
 <button id="rally">集合</button>
 <div class="panel" id="menu">
@@ -139,7 +141,7 @@
   let villages = [], walls = new Map();   // 城壁 "x,y" -> Set(持ち主)
   let wallDots = [];   // 描画用に座標へ直しておく
   function setVillages(list) {
-    villages = list; walls = new Map();
+    villages = list; walls = new Map(); lands.clear();
     for (const v of list) for (const k of v.walls) {
       if (!walls.has(k)) walls.set(k, new Set());
       walls.get(k).add(v.owner);
@@ -245,6 +247,7 @@
         owner = m.owner; species.clear(); creatures.clear();
         m.species.forEach(addSpecies);
         setVillages(m.villages || []);
+        raid = m.attack;
         $('status').textContent = 'オンライン';
       }
       else if (m.type === 'species') addSpecies(m.species);
@@ -274,6 +277,7 @@
         m.pts.forEach(([x, y, c, o]) => setPixel(x, y, c, o));
         say('他の人の線や村の中には、描いたり消したりできません。');
       }
+      else if (m.type === 'attack') raid = m.at;
       else if (m.type === 'spawn') { me.x = m.x; me.y = m.y; pan.x = pan.y = 0; }
       else {
         const p = others.get(m.id);
@@ -406,17 +410,14 @@
 
   // 画面上の点を固定したまま拡大縮小
   function zoomAt(factor, sx, sy) {
-    // 一番引いた状態からさらに縮小すると、地図に切り替わる
-    if (factor < 1 && cell <= 1) { over *= factor; if (over < 0.75) openMap(); return; }
-    if (factor !== 1) over = 1;
-    const next = Math.max(1, Math.min(32, cell * factor));
+    const next = Math.max(MIN_CELL, Math.min(32, cell * factor));
     pan.x += (sx - innerWidth / 2) * (1 / cell - 1 / next);
     pan.y += (sy - innerHeight / 2) * (1 / cell - 1 / next);
     cell = next;
   }
 
   view.onpointerdown = e => {
-    if (mapOpen) return mapDown(e);
+    glide = null;
     if (e.button > 0 || (pointer && pointer.type === 'pen')) return; // ペン使用中は手のひらを無視
     document.activeElement.blur();
     view.setPointerCapture(e.pointerId);
@@ -430,14 +431,14 @@
       return;
     }
     if (pointer || gesture) return;
-    if (moving && (painting() || shaping())) return say('移動中は描けません。');
+    if (!inMap() && moving && (painting() || shaping())) return say('移動中は描けません。');
+    info.map = inMap();
     pointer = info;
     info.sx = info.px = e.clientX; info.sy = info.py = e.clientY;
     last = start = toWorld(e);
-    if (painting()) { action = new Map(); stroke(last, last); }
+    if (!info.map && painting()) { action = new Map(); stroke(last, last); }
   };
   view.onpointermove = e => {
-    if (mapOpen) return mapMove(e);
     const t = touches.get(e.pointerId);
     if (t) { t.clientX = e.clientX; t.clientY = e.clientY; }
     if (gesture) {
@@ -452,7 +453,7 @@
     }
     if (!pointer || e.pointerId !== pointer.id) return;
     pointer.clientX = e.clientX; pointer.clientY = e.clientY;
-    if (mode === 'select') {   // なぞると画面移動
+    if (mode === 'select' || pointer.map) {   // なぞると画面移動
       if (Math.hypot(e.clientX - pointer.sx, e.clientY - pointer.sy) > 8) pointer.dragged = true;
       if (pointer.dragged) { pan.x -= (e.clientX - pointer.px) / cell; pan.y -= (e.clientY - pointer.py) / cell; }
       pointer.px = e.clientX; pointer.py = e.clientY;
@@ -463,17 +464,17 @@
     last = shaping() ? limitShape(p) : p;
   };
   view.onpointerup = view.onpointercancel = e => {
-    if (mapOpen) return mapUp(e);
     touches.delete(e.pointerId);
     if (gesture) {
       if (touches.size === 0) {
-        if (!gesture.moved && performance.now() - gesture.time < 300) undo(); // 2本指タップ
+        if (!gesture.moved && !inMap() && performance.now() - gesture.time < 300) undo(); // 2本指タップ
         gesture = null;
       }
       return;
     }
     if (!pointer || e.pointerId !== pointer.id) return;
-    if (painting()) finishAction();
+    if (pointer.map) { if (e.type === 'pointerup' && !pointer.dragged) chooseTarget(e.clientX, e.clientY); }
+    else if (painting()) finishAction();
     else if (mode === 'select') { if (e.type === 'pointerup' && !pointer.dragged) pick(e.clientX, e.clientY); }
     else if (shaping()) {
       const end = limitShape(toWorld(e));
@@ -516,51 +517,30 @@
   });
   $('jobClose').onclick = closeJobs;
 
-  // --- 勢力図 ---
-  let mapOpen = false, over = 1, mapView = null, mapBuilt = 0;
-  const fingers = new Map();   // 地図に触れている指
-  let tap = null, spread = 0;
-  const layer = document.createElement('canvas');
+  // --- 勢力図：一番引いた先（cell < 1）。画面の移動と拡大縮小はそのまま使える ---
+  const MIN_CELL = 0.08;
+  const inMap = () => cell < 1;
   const HUES = ['#ef4444','#f97316','#22c55e','#8b5cf6','#ec4899','#14b8a6','#eab308','#a16207'];
   const hue = o => o === owner ? '#2f5bea' : HUES[o % HUES.length];
-  const gap2 = () => { const [a, b] = [...fingers.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+  let glide = null, aim = null, raid = null, wasMap = false;
+  const lands = new Map();   // 種id -> 村の内側を塗った画像（城壁が変わるまで使い回す）
 
-  function openMap() {
-    if (mapOpen) return;
-    if (action) apply([...action.values()]);
-    action = pointer = gesture = tap = null; touches.clear(); fingers.clear();
-    mapOpen = true; mapBuilt = 0; over = 1;
-    say('タップでその場所へ／指を広げると戻る');
-  }
-  function closeMap(at) {
-    mapOpen = false; over = 1; fingers.clear();
-    cell = at ? 4 : 2;
-    pan.x = at ? at.x - me.x : 0; pan.y = at ? at.y - me.y : 0;
-    setMode(mode);
-  }
-  $('mapBtn').onclick = () => mapOpen ? closeMap() : openMap();
-
-  function mapDown(e) {
-    view.setPointerCapture(e.pointerId);
-    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    tap = fingers.size === 1 ? { x: e.clientX, y: e.clientY } : null;
-    if (fingers.size === 2) spread = gap2();
-  }
-  function mapMove(e) {
-    if (!fingers.has(e.pointerId)) return;
-    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (fingers.size === 2 && gap2() > spread * 1.3) closeMap();
-  }
-  function mapUp(e) {
-    if (!fingers.delete(e.pointerId)) return;
-    if (e.type !== 'pointerup' || !tap || !mapView || Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 10) return;
-    tap = null;
-    closeMap({ x: (e.clientX - mapView.ox) / mapView.k, y: (e.clientY - mapView.oy) / mapView.k });
+  $('mapBtn').onclick = () => {   // 自分の位置を中心に、なめらかに引く／戻る
+    glide = { cell: inMap() ? 8 : 0.4 };
+    closeJobs();
+  };
+  function stepGlide(dt) {
+    if (!glide) return;
+    const k = Math.min(1, dt * 6);
+    cell *= Math.pow(glide.cell / cell, k);
+    pan.x -= pan.x * k; pan.y -= pan.y * k;
+    if (Math.abs(Math.log(glide.cell / cell)) < 0.01) { cell = glide.cell; pan.x = pan.y = 0; glide = null; }
   }
 
-  // 巣から塗りつぶして村の内側を求める（サーバーの村の判定と同じ）
-  function insideOf(sx, sy) {
-    const seen = new Set(), list = [[Math.floor(sx), Math.floor(sy)]];
+  // 巣から塗りつぶして村の内側を求め、1ドット＝1画素の画像にする
+  function landOf(s) {
+    if (lands.has(s.id)) return lands.get(s.id);
+    const seen = new Set(), list = [[Math.floor(s.x), Math.floor(s.y)]];
     seen.add(list[0].join());
     for (let i = 0; i < list.length && list.length <= 60000; i++)
       for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
@@ -568,61 +548,45 @@
         if (seen.has(k) || pixels.has(k)) continue;
         seen.add(k); list.push([x, y]);
       }
-    return list.length > 60000 ? [] : list;
-  }
-
-  // 地形と領土は重いので、1秒ごとに作り直して使い回す
-  function buildMap(W, H) {
-    let x0 = me.x - 150, x1 = me.x + 150, y0 = me.y - 100, y1 = me.y + 100;
-    const grow = (x, y) => { x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); };
-    for (const key of chunks.keys()) {
-      const [cx, cy] = key.split(',').map(Number);
-      grow(cx * CHUNK, cy * CHUNK); grow((cx + 1) * CHUNK, (cy + 1) * CHUNK);
+    let land = null;
+    if (list.length <= 60000) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const [x, y] of list) { x0 = Math.min(x0, x); y0 = Math.min(y0, y); x1 = Math.max(x1, x); y1 = Math.max(y1, y); }
+      const img = document.createElement('canvas');
+      img.width = x1 - x0 + 1; img.height = y1 - y0 + 1;
+      const g = img.getContext('2d');
+      g.fillStyle = hue(s.owner);
+      for (const [x, y] of list) g.fillRect(x - x0, y - y0, 1, 1);
+      land = { img, x: x0, y: y0 };
     }
-    for (const s of species.values()) grow(s.x, s.y);
-    for (const p of others.values()) grow(p.x, p.y);
-    const top = $('tools').getBoundingClientRect().bottom + 40, high = Math.max(100, H - top - 40);
-    const k = Math.min((W - 40) / (x1 - x0), high / (y1 - y0));
-    mapView = { k, ox: W / 2 - (x0 + x1) / 2 * k, oy: top + high / 2 - (y0 + y1) / 2 * k };
-    const { ox, oy } = mapView;
-    layer.width = W * dpr; layer.height = H * dpr;
-    const g = layer.getContext('2d');
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    lands.set(s.id, land);
+    return land;
+  }
+  // 領土（線より下に描く）。引くほど濃くなる
+  function drawLands(ox, oy) {
+    const fade = Math.min(1, (1 - cell) * 2.5);
     for (const s of species.values()) {
       if (s.hp <= 0) continue;
-      g.fillStyle = hue(s.owner);
-      const village = villages.some(v => v.id === s.id);
-      g.globalAlpha = village ? 0.3 : 0.15;
-      if (village) {
-        const d = Math.max(1, k) + 0.5;
-        g.beginPath();   // まとめて塗ると、ますの重なりが模様にならない
-        for (const [x, y] of insideOf(s.x, s.y)) g.rect(ox + x * k, oy + y * k, d, d);
-        g.fill();
-      } else {   // 村でない巣は、行動範囲のぶんが勢力圏
-        g.beginPath(); g.arc(ox + s.x * k, oy + s.y * k, Math.max(8, ({ near: 20, normal: 40, far: 90 }[s.range] || 40) * k), 0, Math.PI * 2); g.fill();
+      const land = villages.some(v => v.id === s.id) && landOf(s);
+      ctx.globalAlpha = fade * (land ? 0.3 : 0.15);
+      if (land) ctx.drawImage(land.img, ox + land.x * cell, oy + land.y * cell, land.img.width * cell, land.img.height * cell);
+      else {   // 村でない巣は、行動範囲のぶんが勢力圏
+        ctx.fillStyle = hue(s.owner);
+        ctx.beginPath(); ctx.arc(ox + s.x * cell, oy + s.y * cell, Math.max(8, ({ near: 20, normal: 40, far: 90 }[s.range] || 40) * cell), 0, Math.PI * 2); ctx.fill();
       }
     }
-    g.globalAlpha = 1;
-    for (const [key, c] of chunks) {
-      const [cx, cy] = key.split(',').map(Number);
-      g.drawImage(c, ox + cx * CHUNK * k, oy + cy * CHUNK * k, CHUNK * k, CHUNK * k);
-    }
-    for (const [key, wx, wy, owners] of wallDots) {
-      if (!pixels.has(key)) continue;
-      g.fillStyle = hue(owners.values().next().value);
-      g.fillRect(ox + wx * k, oy + wy * k, Math.max(2, k), Math.max(2, k));
-    }
+    ctx.globalAlpha = 1;
   }
-
-  function renderMap(W, H) {
-    if (performance.now() - mapBuilt > 1000) { buildMap(W, H); mapBuilt = performance.now(); }
-    const { k, ox, oy } = mapView;
-    ctx.drawImage(layer, 0, 0, W, H);
-    const dot = (x, y, r, color) => { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(ox + x * k, oy + y * k, r, 0, Math.PI * 2); ctx.fill(); };
-    const label = (text, x, y, color) => {
-      ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center'; ctx.lineWidth = 3;
-      ctx.strokeStyle = '#fff'; ctx.strokeText(text, x, y); ctx.fillStyle = color; ctx.fillText(text, x, y);
-    };
+  const label = (text, x, y, color) => {
+    ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center'; ctx.lineWidth = 3;
+    ctx.strokeStyle = '#fff'; ctx.strokeText(text, x, y); ctx.fillStyle = color; ctx.fillText(text, x, y);
+  };
+  function cross(x, y, color) {
+    ctx.strokeStyle = color; ctx.lineWidth = 3; ctx.beginPath();
+    ctx.moveTo(x - 9, y - 9); ctx.lineTo(x + 9, y + 9); ctx.moveTo(x + 9, y - 9); ctx.lineTo(x - 9, y + 9); ctx.stroke();
+  }
+  function drawMarks(W, H, ox, oy) {
+    const dot = (x, y, r, color) => { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(ox + x * cell, oy + y * cell, r, 0, Math.PI * 2); ctx.fill(); };
     const count = new Map();
     for (const c of creatures.values()) {
       const s = species.get(c.sid);
@@ -632,19 +596,49 @@
     }
     let row = 0;
     for (const s of species.values()) {
-      const n = count.get(s.id) || 0, v = villages.find(v => v.id === s.id);
+      const v = villages.find(v => v.id === s.id);
       const rank = v ? ['集落', '村', '町', '城下町', '王都'][v.level - 1] : '野営';
       if (s.hp > 0) {
         dot(s.x, s.y, 6, hue(s.owner));
-        label(s.title, ox + s.x * k, oy + s.y * k - 10, hue(s.owner));
+        label(s.title, ox + s.x * cell, oy + s.y * cell - 10, hue(s.owner));
       }
-      // 左の一覧
-      if (row < 10) label(`■ ${s.title}（${s.name}） ${rank} ${n}匹`, 110, 110 + row++ * 18, hue(s.owner));
+      if (row < 8) label(`■ ${s.title}（${s.name}） ${rank} ${count.get(s.id) || 0}匹`, 110, 120 + row++ * 18, hue(s.owner));
     }
-    for (const p of others.values()) { dot(p.x, p.y, 4, '#1d2433'); label(p.name, ox + p.x * k, oy + p.y * k + 16, '#1d2433'); }
-    dot(me.x, me.y, 5, '#2f5bea'); label('現在地', ox + me.x * k, oy + me.y * k + 18, '#2f5bea');
-    label('勢力図', W / 2, H - 20, '#1d2433');
+    for (const p of others.values()) { dot(p.x, p.y, 4, '#1d2433'); label(p.name, ox + p.x * cell, oy + p.y * cell + 16, '#1d2433'); }
+    dot(me.x, me.y, 6, '#2f5bea'); label('現在地', ox + me.x * cell, oy + me.y * cell + 19, '#2f5bea');
   }
+  // 攻撃目標（地図でも通常の画面でも表示）
+  function drawTargets(ox, oy) {
+    if (raid && raid.until > Date.now()) {
+      const x = ox + raid.x * cell, y = oy + raid.y * cell;
+      cross(x, y, '#c0262d');
+      label(`攻撃目標　残り${Math.ceil((raid.until - Date.now()) / 1000)}秒`, x, y + 24, '#c0262d');
+    }
+    if (aim && inMap()) cross(ox + aim.x * cell, oy + aim.y * cell, '#1d2433');
+  }
+
+  // --- 攻める場所を決める ---
+  function closeWar() { aim = null; $('war').hidden = true; }
+  function chooseTarget(sx, sy) {
+    const at = { x: cam().x + (sx - innerWidth / 2) / cell, y: cam().y + (sy - innerHeight / 2) / cell };
+    let near = null, best = 30;
+    for (const s of species.values()) {
+      const d = Math.hypot(s.x - at.x, s.y - at.y) * cell;
+      if (s.owner !== owner && s.hp > 0 && d < best) { near = s; best = d; }
+    }
+    aim = near ? { x: near.x, y: near.y } : at;
+    $('warName').textContent = near ? `${near.title}（${near.name}）` : 'この場所';
+    $('war').hidden = false;
+    $('warStop').hidden = !(raid && raid.until > Date.now());
+  }
+  $('warGo').onclick = () => {
+    if (![...species.values()].some(s => s.owner === owner)) say('先に種と巣を作ってください。');
+    else { send({ type: 'attack', x: aim.x, y: aim.y }); say('出撃！衛兵は村に残ります（3分で引き上げ）'); }
+    closeWar();
+  };
+  $('warStop').onclick = () => { send({ type: 'attack', stop: true }); say('引き上げます。'); closeWar(); };
+  $('warView').onclick = () => { pan.x = aim.x - me.x; pan.y = aim.y - me.y; cell = 4; closeWar(); };
+  $('warClose').onclick = closeWar;
 
   // スティック
   const stick = $('stick'), knob = $('knob');
@@ -824,7 +818,7 @@
   });
   view.addEventListener('wheel', e => {
     e.preventDefault();
-    if (mapOpen) { if (e.deltaY < 0) closeMap(); return; }
+    glide = null;
     zoomAt(e.deltaY < 0 ? 1.1 : 1 / 1.1, e.clientX, e.clientY);
   }, { passive: false });
   // iPadのSafariでページ全体が拡大されるのを防ぐ
@@ -910,6 +904,12 @@
         setMode('select'); resume = back;
       } else if (!moving && resume) setMode(resume);
     }
+    stepGlide(dt);
+    if (inMap() !== wasMap) {
+      wasMap = inMap();
+      if (wasMap) { closeJobs(); say('なぞって移動／2本指で拡大縮小／タップで攻める場所'); }
+      else { closeWar(); setMode(mode); }
+    }
     const power = Math.min(1, len);   // 傾きで速さが変わる
     if (len) {
       walkTo(dx / len * power * SPEED * dt, dy / len * power * SPEED * dt);
@@ -968,13 +968,17 @@
     const ox = Math.round(W / 2 - cam().x * cell), oy = Math.round(H / 2 - cam().y * cell);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, W, H);
-    ctx.imageSmoothingEnabled = false;
-    if (mapOpen) return renderMap(W, H);
+    ctx.imageSmoothingEnabled = inMap();   // 引いたときに細い線が消えないように
 
     drawGrid(W, H, ox, oy);
 
+    if (inMap()) drawLands(ox, oy);
     const size = CHUNK * cell;
-    for (let cy = Math.floor(-oy / size); cy * size + oy < H; cy++)
+    if (inMap()) for (const [key, c] of chunks) {   // 引いたときは、描いた区画だけを回る
+      const [cx, cy] = key.split(',').map(Number), x = ox + cx * size, y = oy + cy * size;
+      if (x < W && y < H && x > -size && y > -size) ctx.drawImage(c, x, y, size, size);
+    }
+    else for (let cy = Math.floor(-oy / size); cy * size + oy < H; cy++)
       for (let cx = Math.floor(-ox / size); cx * size + ox < W; cx++) {
         const c = chunks.get(cx + ',' + cy);
         if (!c) continue;
@@ -989,11 +993,13 @@
       for (const [k, wx, wy, owners] of wallDots) {
         const x = ox + wx * cell, y = oy + wy * cell;
         if (owners.has(owner) !== mine || x < -cell || y < -cell || x > W || y > H || !pixels.has(k)) continue;
-        cell < 4 ? ctx.rect(x, y, cell, cell) : ctx.rect(x + 0.5, y + 0.5, cell - 1, cell - 1);
+        cell < 4 ? ctx.rect(x, y, Math.max(2, cell), Math.max(2, cell)) : ctx.rect(x + 0.5, y + 0.5, cell - 1, cell - 1);
       }
       ctx.strokeStyle = ctx.fillStyle = mine ? '#2f5bea' : '#ef4444';
       cell < 4 ? ctx.fill() : ctx.stroke();
     }
+
+    if (inMap()) { drawMarks(W, H, ox, oy); return drawTargets(ox, oy); }
 
     const bar = (x, y, w, ratio, col) => {
       ctx.fillStyle = '#d5dbe7'; ctx.fillRect(x - w / 2, y, w, 4);
@@ -1058,6 +1064,7 @@
       }
     }
     drawPlayer(me, ox + me.x * cell, oy + me.y * cell, true);
+    drawTargets(ox, oy);
 
     if (shaping() && pointer) {   // 指を離す前の下書き
       ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
