@@ -11,7 +11,12 @@ const MAX_PIXELS = 200000;      // メモリ保護のための総ドット数上
 const MAX_SPRITE = 24;
 const MAX_DOTS_PER_SEC = 20000;  // 1接続あたりの描画量制限
 
-const pixels = new Map();       // "x,y" -> color
+let pixelsChanged = false;
+class Canvas extends Map {   // 変化があったかを覚えておく（保存の省略用）
+  set(k, v) { pixelsChanged = true; return super.set(k, v); }
+  delete(k) { pixelsChanged = true; return super.delete(k); }
+}
+const pixels = new Canvas();    // "x,y" -> color
 const players = new Map();      // ws -> player
 let nextId = 1;
 
@@ -41,7 +46,14 @@ function touched(k, added) {
   lastDraw = Date.now();
   if (!added) { if (wallOwners.has(k)) dirty = true; return; }   // 消すと破れるのは城壁だけ
   const waiting = [...species.values()].some(s => s.nest > 0 && !villages.has(s.id));
-  if (waiting || [...villages.values()].some(v => v.inside.has(k))) dirty = true;
+  if (waiting) { dirty = true; return; }
+  const [x, y] = k.split(',').map(Number);
+  for (const v of villages.values()) {
+    if (!v.inside.has(k)) continue;
+    let byWall = false;   // 壁を内側へ厚くしたときは、城壁の範囲が変わる
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) if (v.walls.has((x + dx) + ',' + (y + dy))) byWall = true;
+    if (byWall) dirty = true; else v.inside.delete(k);
+  }
 }
 
 const isSolid = (x, y) => V.blocks(pixels, x + ',' + y);
@@ -541,8 +553,9 @@ function tick(dt) {
       c.vx = Math.cos(a); c.vy = Math.sin(a); c.turn = 1 + Math.random() * 2;
     }
     for (const o of creatures.values()) {
+      if (o === c || o.s !== c.s || Math.abs(o.x - c.x) >= 3 || Math.abs(o.y - c.y) >= 3) continue;
       const d = dist(c, o);
-      if (o === c || o.s !== c.s || d >= 3) continue;
+      if (d >= 3) continue;
       const a = d ? Math.atan2(c.y - o.y, c.x - o.x) : Math.random() * Math.PI * 2;
       const push = V.move(isSolid, c, Math.cos(a) * dt * 8, Math.sin(a) * dt * 8);
       c.x = push.x; c.y = push.y;
@@ -665,7 +678,12 @@ const saveWorld = () => {
     broken: [...broken],
     fields: [...fields.values()]
   }));
-  return enqueue(() => saveKey('pixels', Array.from(pixels, ([k, c]) => [k, c, pixelOwner.get(k) || 0])));
+  return enqueue(async () => {
+    if (!pixelsChanged) return;
+    pixelsChanged = false;
+    try { await saveKey('pixels', Array.from(pixels, ([k, c]) => [k, c, pixelOwner.get(k) || 0])); }
+    catch (e) { pixelsChanged = true; throw e; }
+  });
 };
 
 async function loadAll() {
