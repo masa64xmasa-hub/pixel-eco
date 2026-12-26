@@ -15,6 +15,10 @@ const pixels = new Map();       // "x,y" -> color
 const players = new Map();      // ws -> player
 let nextId = 1;
 
+const fields = new Map();       // id -> 畑 { id, owner, x, y, w, h, growth }
+const MAX_FIELDS = 4, FIELD_MIN = 4, FIELD_MAX = 30;
+const GROW_TIME = 10;           // 農民1人が世話をして実るまでの秒数
+let gifts = [];                 // 直前にエサが手渡された場所（画面の演出用）
 const pixelOwner = new Map();   // "x,y" -> 描いた人
 const broken = new Map();       // 壊された城壁 "x,y" -> { color, owner }（大工が直す）
 const JOBS = ['none', 'farmer', 'soldier', 'builder', 'guard'];
@@ -67,6 +71,58 @@ function insideOther(k, owner) {
   return other;
 }
 // 自分の巣があれば巣へ。なければ、他の人から離れた場所へ
+function publicFields() {
+  return [...fields.values()].map(f => [f.id, f.owner, f.x, f.y, f.w, f.h]);
+}
+const inField = (f, p) => p.x >= f.x && p.y >= f.y && p.x < f.x + f.w && p.y < f.y + f.h;
+function createField(p, m) {
+  if (![m.x, m.y, m.w, m.h].every(Number.isInteger) || !isCoord(m.x) || !isCoord(m.y)) return;
+  if (m.w < FIELD_MIN || m.h < FIELD_MIN || m.w > FIELD_MAX || m.h > FIELD_MAX) return `畑は${FIELD_MIN}〜${FIELD_MAX}マスの大きさにしてください。`;
+  if ([...fields.values()].filter(f => f.owner === p.owner).length >= MAX_FIELDS) return `畑は${MAX_FIELDS}つまでです。`;
+  if ([...fields.values()].some(f => m.x < f.x + f.w && f.x < m.x + m.w && m.y < f.y + f.h && f.y < m.y + m.h)) return 'ほかの畑と重なっています。';
+  for (let y = m.y; y < m.y + m.h; y++) for (let x = m.x; x < m.x + m.w; x++)
+    if (insideOther(x + ',' + y, p.owner)) return '他の人の村の中には畑を作れません。';
+  const id = nextId++;
+  fields.set(id, { id, owner: p.owner, x: m.x, y: m.y, w: m.w, h: m.h, growth: 0 });
+  broadcast({ type: 'fields', list: publicFields() });
+}
+
+// 農民の仕事。向かう場所を返す（仕事がなければ null）
+function farming(c, dt) {
+  c.carry = c.carry || 0;
+  if (c.carry && c.hp < c.max * 0.5) { c.carry--; c.hp = Math.min(c.max, c.hp + 30); }   // 自分も食べる
+  if (c.carry) {   // いちばんお腹を空かせた仲間へ届ける
+    let hungry = null, low = 0.95;
+    for (const o of creatures.values()) {
+      const ratio = o.hp / o.max;
+      if (o !== c && o.s === c.s && o.job !== 'farmer' && ratio < low && dist(c, o) < 200) { hungry = o; low = ratio; }
+    }
+    if (hungry) {
+      if (dist(c, hungry) < 3 && c.cool <= 0) {
+        c.carry--; c.cool = 0.5;
+        hungry.hp = Math.min(hungry.max, hungry.hp + 30);
+        gainXp(hungry, 1);
+        gifts.push([Math.round(hungry.x), Math.round(hungry.y)]);
+      }
+      return hungry;
+    }
+  }
+  let field = null, near = 300;
+  for (const f of fields.values()) {
+    if (f.owner !== c.s.owner || (c.carry && f.growth >= GROW_TIME)) continue;
+    const d = Math.hypot(f.x + f.w / 2 - c.x, f.y + f.h / 2 - c.y);
+    if (d < near) { near = d; field = f; }
+  }
+  if (!field) return null;
+  if (!inField(field, c)) return { x: field.x + field.w / 2, y: field.y + field.h / 2 };
+  field.growth = Math.min(GROW_TIME, field.growth + dt);
+  if (field.growth >= GROW_TIME && !c.carry) {   // 収穫：広い畑ほどたくさん取れる
+    c.carry = Math.max(2, Math.min(12, Math.floor(field.w * field.h / 25)));
+    field.growth = 0;
+  }
+  return { x: c.x, y: c.y };   // 畑にとどまって世話をする
+}
+
 function spawnPoint(owner) {
   for (const s of species.values()) if (s.owner === owner && s.nest > 0) return { x: s.x, y: s.y };
   const busy = [...species.values(), ...players.values()].filter(o => o.owner !== owner);
@@ -197,6 +253,7 @@ async function login(ws, m) {
     pixels: Array.from(pixels, ([k, c]) => [...k.split(',').map(Number), c, pixelOwner.get(k) || 0]),
     players: Array.from(players.values()),
     villages: publicVillages(),
+    fields: publicFields(),
     attack: [...species.values()].find(s => s.owner === a.id)?.attack || null
   }));
   players.set(ws, p);
@@ -410,10 +467,7 @@ function tick(dt) {
 
     let target = enemy || nest || meal;
     let waiting = false, repair = null;
-    if (job === 'farmer' && atHome && (c.work = (c.work || 6) - dt) <= 0) {   // 農民：エサを育てる
-      c.work = 6;
-      if (food.length < 400) food.push({ x: c.x, y: c.y });
-    }
+    const farm = job === 'farmer' && !leader && !raid && !enemy ? farming(c, dt) : null;
     if (job === 'builder' && !enemy && !leader) {   // 大工：壊れた城壁、次に巣を直す
       let near = 150;
       for (const [k, w] of broken) {
@@ -435,6 +489,7 @@ function tick(dt) {
     }
     else if (raid) target = enemy || nest || (dist(c, raid) > 12 ? raid : null);
     else if (repair) target = repair;
+    else if (farm) target = farm;
     else if (job === 'builder' && !enemy && c.s.nest > 0 && c.s.nest < c.s.nestMax) target = c.s;
     else if (job === 'guard' && !enemy && c.s.nest > 0 && dist(c, c.s) > 14) target = c.s;
     else if (temper === 'timid' && enemy) target = { x: c.x * 2 - enemy.x, y: c.y * 2 - enemy.y }; // 逃げる
@@ -464,7 +519,9 @@ function tick(dt) {
     const atk = c.s.st.atk * (1 + (c.level - 1) * 0.25) * (job === 'soldier' ? 1.4 : 1);
     if (!target || dist(c, target) > 1.5) {
       // 村の中にいて戦いも集合もないときは、城壁の内側で暮らす
-      const stay = atHome && !enemy && !nest && !leader && !repair && !raid;
+      // 村の外の畑へ向かうときは、自分の城壁を通り抜ける
+      const outing = farm && !village?.inside.has(Math.floor(farm.x) + ',' + Math.floor(farm.y));
+      const stay = atHome && !enemy && !nest && !leader && !repair && !raid && !outing;
       const pace = c.s.st.speed * (marching ? 2 : 1) * dt;
       const next = V.move(stay ? (x, y) => pixels.has(x + ',' + y) : solid, c, c.vx * pace, c.vy * pace);
       c.x = next.x; c.y = next.y;
@@ -518,7 +575,9 @@ setInterval(() => {
   broadcast({
     type: 'world',
     species: [...species.values()].map(s => [s.id, Math.max(0, s.nest), s.nestMax, s.level]),
-    creatures: [...creatures.values()].map(c => [c.id, c.s.id, +c.x.toFixed(1), +c.y.toFixed(1), c.hp / c.max, c.level, JOBS.indexOf(c.job || 'none')]),
+    creatures: [...creatures.values()].map(c => [c.id, c.s.id, +c.x.toFixed(1), +c.y.toFixed(1), c.hp / c.max, c.level, JOBS.indexOf(c.job || 'none'), c.job === 'farmer' ? c.carry || 0 : 0]),
+    fields: [...fields.values()].map(f => [f.id, +(f.growth / GROW_TIME).toFixed(2)]),
+    gifts: gifts.splice(0),
     food: food.map(f => [Math.round(f.x), Math.round(f.y)])
   });
 }, 100);
@@ -571,7 +630,8 @@ const saveWorld = () => {
     nextId,
     species: [...species.values()],
     creatures: [...creatures.values()].map(c => ({ ...c, s: c.s.id })),
-    broken: [...broken]
+    broken: [...broken],
+    fields: [...fields.values()]
   }));
   return enqueue(() => saveKey('pixels', Array.from(pixels, ([k, c]) => [k, c, pixelOwner.get(k) || 0])));
 };
@@ -583,6 +643,7 @@ async function loadAll() {
     nextId = Math.max(nextId, world.nextId);
     for (const s of world.species) species.set(s.id, s);
     for (const [k, w] of world.broken || []) broken.set(k, w);
+    for (const f of world.fields || []) fields.set(f.id, f);
     for (const c of world.creatures) if (species.has(c.s)) creatures.set(c.id, { ...c, s: species.get(c.s) });
   }
   for (const [k, c, o] of dots || []) { pixels.set(k, c); if (o) pixelOwner.set(k, o); }
@@ -623,6 +684,11 @@ function handle(ws, m) {
     ws.send(JSON.stringify(error ? { type: 'news', text: error } : { type: 'nestOk' }));
   } else if (m.type === 'edit') {
     editSpecies(p, m);
+  } else if (m.type === 'field') {
+    const error = createField(p, m);
+    if (error) ws.send(JSON.stringify({ type: 'news', text: error }));
+  } else if (m.type === 'fieldDelete') {
+    if (fields.get(m.id)?.owner === p.owner) { fields.delete(m.id); broadcast({ type: 'fields', list: publicFields() }); }
   } else if (m.type === 'attack') {
     const mine = [...species.values()].filter(s => s.owner === p.owner);
     if (!m.stop && (!isCoord(m.x) || !isCoord(m.y) || !mine.length)) return;
