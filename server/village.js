@@ -47,16 +47,19 @@ function canSee(solid, a, b) {
 }
 
 // 巣の位置から塗りつぶし、外に漏れなければ村。漏れたら null
+// 色の末尾が p のドットは「すり抜けブロック」。壁にも城壁にもならない
+const blocks = (pixels, k) => pixels.has(k) && !String(pixels.get(k)).endsWith('p');
+
 function findVillage(pixels, sx, sy, cache = []) {
   const start = [Math.floor(sx), Math.floor(sy)];
-  if (pixels.has(key(...start))) return null;
+  if (blocks(pixels, key(...start))) return null;
   const known = cache.find(c => c.inside.has(key(...start)));
   if (known) return known.village;
   const inside = new Set([key(...start)]), cells = [start], walls = new Set();
   for (let i = 0; i < cells.length; i++) {
     for (const [dx, dy] of NEAR4) {
       const x = cells[i][0] + dx, y = cells[i][1] + dy, k = key(x, y);
-      if (pixels.has(k) || inside.has(k)) continue;
+      if (blocks(pixels, k) || inside.has(k)) continue;
       inside.add(k); cells.push([x, y]);
       if (cells.length > MAX_AREA) { cache.push({ inside, village: null }); return null; }
     }
@@ -67,7 +70,7 @@ function findVillage(pixels, sx, sy, cache = []) {
     const next = [];
     for (const [cx, cy] of edge) for (const [dx, dy] of NEAR8) {
       const x = cx + dx, y = cy + dy, k = key(x, y);
-      if (!pixels.has(k) || walls.has(k)) continue;
+      if (!blocks(pixels, k) || walls.has(k)) continue;
       walls.add(k); next.push([x, y]);
     }
     edge = next;
@@ -77,4 +80,4 @@ function findVillage(pixels, sx, sy, cache = []) {
   return village;
 }
 
-module.exports = { BODY, TIERS, TIER_NAMES, tier, hits, move, canSee, findVillage };
+module.exports = { BODY, TIERS, TIER_NAMES, tier, blocks, hits, move, canSee, findVillage };
