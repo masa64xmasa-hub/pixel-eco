@@ -55,6 +55,12 @@ function findVillage(pixels, sx, sy, cache = []) {
   if (blocks(pixels, key(...start))) return null;
   const known = cache.find(c => c.inside.has(key(...start)));
   if (known) return known.village;
+  // 先に上下左右へ線を伸ばし、どれか壁に当たらなければ囲いはない（全部塗りつぶすより軽い）
+  for (const [dx, dy] of NEAR4) {
+    let n = 1;
+    while (n <= 600 && !blocks(pixels, key(start[0] + dx * n, start[1] + dy * n))) n++;
+    if (n > 600) return null;
+  }
   const inside = new Set([key(...start)]), cells = [start], walls = new Set();
   for (let i = 0; i < cells.length; i++) {
     for (const [dx, dy] of NEAR4) {
