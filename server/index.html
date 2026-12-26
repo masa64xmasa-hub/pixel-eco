@@ -78,6 +78,55 @@
     #info { top:auto; bottom:calc(170px + env(safe-area-inset-bottom)); width:160px; }
     #brush, #hint { top:calc(124px + env(safe-area-inset-top)); }
   }
+  /* --- エサ・チャット・外交 --- */
+  #feed { position:fixed; right:28px; bottom:calc(136px + env(safe-area-inset-bottom)); width:76px; height:76px; border-radius:50%; border:2px solid var(--ink); font-weight:700; font-size:12px; padding:0; }
+  .row { display:flex; gap:6px; align-items:center; }
+  .badge { display:inline-block; min-width:16px; margin-left:4px; padding:0 4px; border-radius:8px; background:#c0262d; color:#fff; font-size:11px; line-height:16px; }
+  #chat { z-index:7; right:136px; bottom:calc(8px + env(safe-area-inset-bottom)); width:min(340px, calc(100% - 16px)); flex-direction:column; align-items:stretch; }
+  #chat .row b { flex:1; }
+  #chatLog { height:min(240px, 30vh); overflow-y:auto; font-size:13px; line-height:1.5; overflow-wrap:anywhere; }
+  #chatLog, #chatLog * { touch-action:pan-y; }
+  #chatLog .dm { color:#7c3aed; }
+  #chatText { flex:1; min-width:0; user-select:text; -webkit-user-select:text; }
+  #diplo { width:min(420px, 94vw); max-height:84vh; overflow-y:auto; font-size:13px; }
+  #diplo .row { flex-wrap:wrap; margin:6px 0; }
+  #diplo > .row b, #nations .row b, #offers .row span { flex:1; min-width:90px; }
+  #giveN, #wantN { width:80px; }
+  #trade { border-top:2px solid var(--line); margin-top:8px; padding-top:8px; }
+  /* --- スマホ（せまい画面） --- */
+  @media (max-width: 600px), (max-height: 500px) {
+    button, input { font-size:12px; }
+    #tools { top:auto; bottom:calc(6px + env(safe-area-inset-bottom)); left:6px; right:6px; transform:none; width:auto; max-width:none;
+      flex-wrap:nowrap; justify-content:safe center; overflow-x:auto; padding:5px; z-index:4; }
+    #tools, #tools * { touch-action:pan-x; }
+    #tools button { padding:11px 10px; flex:none; }
+    #info { top:calc(6px + env(safe-area-inset-top)); bottom:auto; left:6px; width:148px; padding:5px 7px; font-size:11px; gap:2px; }
+    #info #inkMade, #info #status { display:none; }
+    #menu { top:calc(6px + env(safe-area-inset-top)); right:6px; transform:none; width:auto; flex-direction:row; flex-wrap:wrap; justify-content:flex-end;
+      max-width:calc(100% - 166px); padding:4px; gap:4px; z-index:6; }
+    #menu button { padding:9px 8px; }
+    #more { position:absolute; top:calc(100% + 4px); right:0; width:130px; padding:6px; background:#fff; border:1.5px solid var(--ink); border-radius:10px; }
+    #more[hidden] { display:none; }
+    #stick { width:108px; height:108px; left:calc(10px + env(safe-area-inset-left)); bottom:calc(70px + env(safe-area-inset-bottom)); }
+    #knob { width:44px; height:44px; left:30px; top:30px; }
+    #rally { width:70px; height:70px; right:12px; bottom:calc(70px + env(safe-area-inset-bottom)); }
+    #feed { width:58px; height:58px; right:18px; bottom:calc(148px + env(safe-area-inset-bottom)); font-size:11px; }
+    #brush { top:auto; bottom:calc(68px + env(safe-area-inset-bottom)); z-index:8; }
+    #hint { top:calc(112px + env(safe-area-inset-top)); font-size:11px; }
+    #jobs, #war { bottom:calc(68px + env(safe-area-inset-bottom)); max-width:calc(100% - 12px); z-index:6; }
+    #chat { left:6px; right:6px; width:auto; bottom:calc(68px + env(safe-area-inset-bottom)); }
+    #rank { top:120px; transform:none; z-index:5; }
+  }
+  @media (max-width: 500px) {   /* 縦持ち：道具は横にすべらせず全部見せる */
+    #tools { gap:2px; padding:4px; }
+    #tools .sep { display:none; }
+    #tools button { flex:1 1 auto; padding:12px 0; min-width:0; gap:2px; justify-content:center; }
+    #dotNow { width:14px; height:14px; }
+    #info { width:140px; }
+    #menu { max-width:calc(100% - 156px); gap:3px; padding:3px; flex-wrap:nowrap; }
+    #menu button { padding:10px 4px; font-size:11px; }
+    .badge { margin-left:1px; min-width:13px; padding:0 2px; line-height:13px; font-size:9px; }
+  }
 </style>
 </head>
 <body>
@@ -108,6 +157,23 @@
   <small id="pos"></small>
 </div>
 <div id="hint"></div>
+<div class="panel" id="chat" hidden>
+  <div class="row"><b>チャット</b><select id="chatTo" aria-label="送り先"></select><button id="chatClose">閉じる</button></div>
+  <div id="chatLog" role="log"></div>
+  <form class="row" id="chatForm"><input id="chatText" maxlength="100" placeholder="メッセージ" autocomplete="off" enterkeyhint="send"><button class="on">送る</button></form>
+</div>
+<dialog id="diplo">
+  <div class="row"><b>外交</b><button id="diploClose">閉じる</button></div>
+  <div id="offers"></div>
+  <div id="nations"></div>
+  <form id="trade" hidden>
+    <b id="tradeName"></b>
+    <div class="row">あげる<input id="giveN" type="number" min="0" max="1000" value="0" inputmode="numeric"><select id="giveRes"><option value="food">エサ</option><option value="ink">墨</option></select></div>
+    <div class="row">もらう<input id="wantN" type="number" min="0" max="1000" value="0" inputmode="numeric"><select id="wantRes"><option value="food">エサ</option><option value="ink">墨</option></select></div>
+    <small>墨は、住民が作った分のうち使っていないものだけ渡せます。</small>
+    <div class="row"><button class="on">この内容で提案</button><button type="button" id="tradeCancel">やめる</button></div>
+  </form>
+</dialog>
 <div class="panel" id="jobs" hidden><b id="jobName"></b>
   <button data-job="none">自由</button><button data-job="farmer">農民</button><button data-job="soldier">兵士</button>
   <button data-job="builder">大工</button><button data-job="guard">衛兵</button><button data-job="maker">墨職人</button><button id="jobClose">閉じる</button></div>
@@ -115,11 +181,14 @@
   <button id="warGo" class="on">ここを攻める</button><button id="warView">ここを見る</button><button id="warStop">攻撃をやめる</button><button id="warClose">閉じる</button></div>
 <div id="stick" aria-label="移動スティック"><div id="knob"></div></div>
 <button id="rally">集合</button>
+<button id="feed">エサやり</button>
 <div class="panel" id="menu">
   <button id="mapBtn">地図</button>
   <button id="homeBtn">帰る</button>
-  <button id="moreBtn" aria-expanded="false">メニュー</button>
+  <button id="chatBtn">チャット<b class="badge" id="chatBadge" hidden></b></button>
+  <button id="moreBtn" aria-expanded="false">メニュー<b class="badge" id="moreBadge" hidden></b></button>
   <div id="more" hidden>
+    <button id="diploBtn">外交<b class="badge" id="diploBadge" hidden></b></button>
     <button id="nestBtn">種と巣</button>
     <button data-mode="avatar">自分の姿</button>
     <button id="rankBtn">ランキング</button>
@@ -190,14 +259,16 @@
       let c = wallChunks.get(ck);
       if (!c) { c = document.createElement('canvas'); c.width = c.height = CHUNK; wallChunks.set(ck, c); }
       const g = c.getContext('2d');
-      g.fillStyle = owners.has(owner) ? 'rgba(47,91,234,.65)' : 'rgba(239,68,68,.7)';
+      g.fillStyle = owners.has(owner) ? 'rgba(47,91,234,.65)' : [...owners].some(allied) ? 'rgba(22,163,74,.65)' : 'rgba(239,68,68,.7)';
       g.fillRect(x - cx * CHUNK, y - cy * CHUNK, 1, 1);
     }
   }
   // 他人の線と城壁は消せない・塗れない
   const locked = k => (walls.has(k) && !walls.get(k).has(owner)) || (inked.has(k) && inked.get(k) !== owner);
   const ghostly = k => !!pixels.get(k)?.endsWith('p');   // すり抜けブロック
-  const solid = (x, y) => { const k = x + ',' + y; return pixels.has(k) && !ghostly(k) && !walls.get(k)?.has(owner); };
+  const relOf = o => diplo.nations.find(n => n.id === o)?.rel;
+  const allied = o => o === owner || relOf(o) === 'ally';
+  const solid = (x, y) => { const k = x + ',' + y; return pixels.has(k) && !ghostly(k) && !allied(inked.get(k)) && ![...walls.get(k) || []].some(allied); };
   // 体（3×3）が重なる壁。サーバー側の village.js と同じ判定
   function hits(x, y) {
     const out = [];
@@ -223,7 +294,7 @@
   try { token = localStorage.getItem('pe-token') || ''; } catch {}
   const saveToken = t => { token = t; try { localStorage.setItem('pe-token', t); } catch {} };
 
-  let mode = 'draw', color = COLORS[0], cell = 8, ws = null, retry = 1000;
+  let mode = 'draw', color = COLORS[0], cell = Math.min(innerWidth, innerHeight) < 600 ? 5 : 8, ws = null, retry = 1000;
   let pointer = null, last = null, start = null, moving = false, resume = null, ghost = '';
   // 色・太さの小窓と、右のメニュー
   function showBrush(open) { $('brush').hidden = !open; $('brushBtn').setAttribute('aria-expanded', open); }
@@ -307,6 +378,8 @@
         setVillages(m.villages || []);
         raid = m.attack;
         ink = m.ink;
+        setDiplo(m.diplo);
+        $('chatLog').replaceChildren(); (m.chat || []).forEach(x => addChat(x, true));
         fields = m.fields || [];
         $('status').textContent = 'オンライン';
       }
@@ -342,6 +415,8 @@
       else if (m.type === 'attack') raid = m.at;
       else if (m.type === 'fields') fields = m.list;
       else if (m.type === 'ink') ink = m;
+      else if (m.type === 'diplo') setDiplo(m);
+      else if (m.type === 'chat') addChat(m.msg);
       else if (m.type === 'spawn') { me.x = m.x; me.y = m.y; pan.x = pan.y = 0; }
       else {
         const p = others.get(m.id);
@@ -362,7 +437,7 @@
 
   // --- ログイン ---
   function showLogin(text) {
-    loggedIn = false; pointer = null; keys.clear(); $('dlg').close();
+    loggedIn = false; pointer = null; keys.clear(); $('dlg').close(); $('diplo').close(); $('chat').hidden = true;
     $('login').hidden = false; $('loginNote').textContent = text;
   }
   function auth(mode) {
@@ -594,6 +669,76 @@
     }
   }
 
+  // --- 外交とチャット ---
+  let diplo = { nations: [], offers: [] }, unread = 0, tradeWith = 0;
+  const el = (tag, text, props) => Object.assign(document.createElement(tag), { textContent: text || '', ...props });
+  const act = (text, onclick, cls) => el('button', text, { type: 'button', onclick, className: cls || '' });
+  const REL = { ally: '同盟', pact: '不可侵' }, KIND = { ally: '同盟', pact: '不可侵条約', trade: '貿易' };
+  const goods = g => g.n ? `${g.res === 'ink' ? '墨' : 'エサ'}${g.n}` : 'なし';
+  function badge(id, n) { $(id).hidden = !n; $(id).textContent = n; }
+  function setDiplo(d) {
+    if (!d) return;
+    const rels = JSON.stringify(diplo.nations.map(n => [n.id, n.rel]));
+    diplo = d;
+    if (rels !== JSON.stringify(d.nations.map(n => [n.id, n.rel]))) setVillages(villages);   // 壁の色を塗り直す
+    const incoming = d.offers.filter(o => o.to === owner).length;
+    badge('diploBadge', incoming); badge('moreBadge', incoming);
+    // 国の一覧
+    $('offers').replaceChildren(...d.offers.map(o => {
+      const mine = o.from === owner, row = el('div', '', { className: 'row' });
+      const what = o.kind === 'trade' ? `貿易（もらう ${goods(mine ? o.want : o.give)}／渡す ${goods(mine ? o.give : o.want)}）` : KIND[o.kind];
+      row.append(el('span', mine ? `${o.toName} に提案中：${what}` : `${o.fromName} から：${what}`));
+      if (!mine) row.append(act('受ける', () => send({ type: 'answer', id: o.id, yes: true }), 'on'));
+      row.append(act(mine ? '取り下げる' : '断る', () => send({ type: 'answer', id: o.id, yes: false })));
+      return row;
+    }));
+    $('nations').replaceChildren(...(d.nations.length ? d.nations.map(n => {
+      const row = el('div', '', { className: 'row' });
+      row.append(el('b', `${n.online ? '●' : '○'} ${n.name}${n.rel ? `（${REL[n.rel]}）` : ''}`));
+      if (!n.rel) row.append(act('不可侵', () => send({ type: 'propose', to: n.id, kind: 'pact' })));
+      if (n.rel !== 'ally') row.append(act('同盟', () => send({ type: 'propose', to: n.id, kind: 'ally' })));
+      if (n.rel) row.append(act('破棄', () => { if (confirm(`${n.name} との${REL[n.rel]}を破棄しますか？`)) send({ type: 'breakTreaty', to: n.id }); }));
+      row.append(act('貿易', () => { tradeWith = n.id; $('tradeName').textContent = `${n.name} との貿易`; $('trade').hidden = false; }));
+      row.append(act('話す', () => { $('diplo').close(); openChat(n.id); }));
+      return row;
+    }) : [el('p', 'ほかの国はまだありません。')]));
+    // チャットの送り先（選んでいる相手は保つ）
+    const to = $('chatTo').value;
+    $('chatTo').replaceChildren(new Option('全体へ', '0'), ...d.nations.map(n => new Option(n.name + ' だけに', n.id)));
+    $('chatTo').value = [...$('chatTo').options].some(o => o.value === to) ? to : '0';
+  }
+  function addChat(m, old) {
+    const mine = m.from === owner;
+    const line = el('div', `${m.name}${m.to ? ` → ${mine ? m.toName : 'あなた'}` : ''}：${m.text}`, { className: m.to ? 'dm' : '' });
+    $('chatLog').append(line);
+    while ($('chatLog').childElementCount > 80) $('chatLog').firstChild.remove();
+    $('chatLog').scrollTop = $('chatLog').scrollHeight;
+    if (!old && !mine && $('chat').hidden) { badge('chatBadge', ++unread); say(line.textContent); }
+  }
+  function openChat(to) {
+    $('chat').hidden = false; unread = 0; badge('chatBadge', 0);
+    if (to !== undefined) $('chatTo').value = to;
+    $('chatLog').scrollTop = $('chatLog').scrollHeight;
+  }
+  $('chatBtn').onclick = () => $('chat').hidden ? openChat() : $('chat').hidden = true;
+  $('chatClose').onclick = () => { $('chatText').blur(); $('chat').hidden = true; };
+  $('chatForm').onsubmit = e => {
+    e.preventDefault();
+    const text = $('chatText').value.trim();
+    if (!text) return;
+    send({ type: 'chat', text, to: +$('chatTo').value });
+    $('chatText').value = '';
+  };
+  $('diploBtn').onclick = () => { $('trade').hidden = true; $('diplo').showModal(); };
+  $('diploClose').onclick = () => $('diplo').close();
+  $('tradeCancel').onclick = () => $('trade').hidden = true;
+  $('trade').onsubmit = e => {
+    e.preventDefault();
+    send({ type: 'propose', to: tradeWith, kind: 'trade', give: { res: $('giveRes').value, n: +$('giveN').value | 0 }, want: { res: $('wantRes').value, n: +$('wantN').value | 0 } });
+    $('trade').hidden = true;
+  };
+  $('feed').onclick = () => send({ type: 'feed' });
+
   // --- 仕事の割り当て ---
   const JOB_IDS = ['none', 'farmer', 'soldier', 'builder', 'guard', 'maker'];
   const JOB_MARK = ['', '農', '兵', '工', '衛', '墨'];
@@ -622,15 +767,15 @@
   $('jobClose').onclick = closeJobs;
 
   // --- 勢力図：一番引いた先（cell < 1）。画面の移動と拡大縮小はそのまま使える ---
-  const MIN_CELL = 0.08;
+  const MIN_CELL = 0.02;   // 出現範囲が広いので、地図はここまで引ける
   const inMap = () => cell < 1;
   const HUES = ['#ef4444','#f97316','#22c55e','#8b5cf6','#ec4899','#14b8a6','#eab308','#a16207'];
-  const hue = o => o === owner ? '#2f5bea' : HUES[o % HUES.length];
+  const hue = o => o === owner ? '#2f5bea' : relOf(o) === 'ally' ? '#16a34a' : HUES[o % HUES.length];
   let glide = null, aim = null, raid = null, wasMap = false;
   const lands = new Map();   // 種id -> 村の内側を塗った画像（城壁が変わるまで使い回す）
 
   $('mapBtn').onclick = () => {   // 自分の位置を中心に、なめらかに引く／戻る
-    glide = { cell: inMap() ? 8 : 0.4 };
+    glide = { cell: inMap() ? (Math.min(innerWidth, innerHeight) < 600 ? 5 : 8) : 0.4 };
     closeJobs();
   };
   function stepGlide(dt) {
@@ -749,11 +894,12 @@
   let stickId = null;
   function moveStick(e) {
     const r = stick.getBoundingClientRect();
-    let x = (e.clientX - r.left - r.width / 2) / 45, y = (e.clientY - r.top - r.height / 2) / 45;
+    const reach = r.width * 0.35;
+    let x = (e.clientX - r.left - r.width / 2) / reach, y = (e.clientY - r.top - r.height / 2) / reach;
     const len = Math.hypot(x, y);
     if (len > 1) { x /= len; y /= len; }
     stickVec.x = x; stickVec.y = y;
-    knob.style.transform = `translate(${x * 40}px,${y * 40}px)`;
+    knob.style.transform = `translate(${x * r.width * 0.31}px,${y * r.width * 0.31}px)`;
   }
   stick.onpointerdown = e => { stickId = e.pointerId; stick.setPointerCapture(e.pointerId); moveStick(e); };
   stick.onpointermove = e => { if (e.pointerId === stickId) moveStick(e); };
@@ -946,7 +1092,7 @@
   addEventListener('wheel', e => { if (e.ctrlKey) e.preventDefault(); }, { passive: false });
 
   addEventListener('keydown', e => {
-    if (e.target.tagName === 'INPUT' || $('dlg').open || !loggedIn) return;
+    if (['INPUT', 'SELECT'].includes(e.target.tagName) || $('dlg').open || $('diplo').open || !loggedIn) return;
     if (e.ctrlKey || e.metaKey) {
       if (e.code === 'KeyZ') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
       return;
@@ -1113,7 +1259,7 @@
       ctx.fillStyle = '#d5dbe7'; ctx.fillRect(x - w / 2, y, w, 4);
       ctx.fillStyle = col; ctx.fillRect(x - w / 2, y, w * ratio, 4);
     };
-    const tint = s => s.owner === owner ? '#2f5bea' : '#ef4444';
+    const tint = s => s.owner === owner ? '#2f5bea' : relOf(s.owner) === 'ally' ? '#16a34a' : relOf(s.owner) === 'pact' ? '#64748b' : '#ef4444';
     ctx.fillStyle = '#22c55e';
     const seen = (x, y, m = 60) => x > -m && y > -m && x < W + m && y < H + m;
     food.forEach(([x, y]) => {
@@ -1201,7 +1347,7 @@
     const mine = [...species.values()].filter(s => s.owner === owner);
     const count = [...creatures.values()].filter(c => species.get(c.sid)?.owner === owner).length;
     const left = Math.max(0, ink.limit - ink.used);
-    $('inkText').textContent = `インク 残り ${left} / ${ink.limit}`;
+    $('inkText').textContent = `墨 ${left}/${ink.limit}　エサ ${ink.food || 0}`;
     $('inkBar').style.width = Math.min(100, left / ink.limit * 100) + '%';
     $('inkMade').textContent = ink.made ? `住民が作った分 ${ink.made}` : '';
     $('pos').textContent = `${others.size + 1}人　種 ${mine.length}　生き物 ${count}　(${Math.round(me.x)}, ${Math.round(me.y)})`;
