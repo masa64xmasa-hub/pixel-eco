@@ -19,9 +19,16 @@ const fields = new Map();       // id -> 畑 { id, owner, x, y, w, h, growth }
 const MAX_FIELDS = 4, FIELD_MIN = 4, FIELD_MAX = 30;
 const GROW_TIME = 10;           // 農民1人が世話をして実るまでの秒数
 let gifts = [];                 // 直前にエサが手渡された場所（画面の演出用）
-const pixelOwner = new Map();   // "x,y" -> 描いた人
+const INK_BASE = 3000;   // 最初に残しておけるドット数（墨職人が作った分だけ増える）
+const inkUsed = new Map();   // 持ち主 -> いまキャンバスにあるドット数
+class Owners extends Map {   // 持ち主の記録を変えるだけで、使用量も数え直される
+  set(k, o) { this.delete(k); inkUsed.set(o, (inkUsed.get(o) || 0) + 1); return super.set(k, o); }
+  delete(k) { const o = super.get(k); if (o !== undefined) inkUsed.set(o, inkUsed.get(o) - 1); return super.delete(k); }
+}
+const pixelOwner = new Owners();   // "x,y" -> 描いた人
 const broken = new Map();       // 壊された城壁 "x,y" -> { color, owner }（大工が直す）
-const JOBS = ['none', 'farmer', 'soldier', 'builder', 'guard'];
+const JOBS = ['none', 'farmer', 'soldier', 'builder', 'guard', 'maker'];
+const INK_RATE = 1;   // 墨職人1人が1秒に作る量
 const ATTACK_TIME = 3 * 60000;   // 出撃は3分で自動的に引き上げ
 const SPAWN_RANGE = 1500, SPAWN_GAP = 250;   // 出現する広さと、他の人から空ける距離
 const villages = new Map();     // 種id -> 村
@@ -37,6 +44,8 @@ function touched(k, added) {
   if (waiting || [...villages.values()].some(v => v.inside.has(k))) dirty = true;
 }
 
+const isSolid = (x, y) => V.blocks(pixels, x + ',' + y);
+const isInk = c => typeof c === 'string' && /^#[0-9a-f]{6}p?$/i.test(c);
 const isColor = c => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
 const isCoord = v => Number.isFinite(v) && Math.abs(v) <= LIMIT;
 const isCell = v => Number.isInteger(v) && Math.abs(v) <= LIMIT + 100000;
@@ -58,7 +67,7 @@ const creatures = new Map();  // id -> 生き物
 // 自分の村の城壁は通れる（持ち主と、その生き物）
 const solidFor = owner => (x, y) => {
   const k = x + ',' + y;
-  return pixels.has(k) && pixelOwner.get(k) !== owner && !wallOwners.get(k)?.has(owner);
+  return V.blocks(pixels, k) && pixelOwner.get(k) !== owner && !wallOwners.get(k)?.has(owner);
 };
 // 他の人の村の内側か
 function insideOther(k, owner) {
@@ -123,13 +132,25 @@ function farming(c, dt) {
   return { x: c.x, y: c.y };   // 畑にとどまって世話をする
 }
 
+function inkOf(owner) {
+  const made = Math.floor(byId.get(owner)?.made || 0);
+  return { used: inkUsed.get(owner) || 0, limit: INK_BASE + made, made };
+}
+// 使用量が変わった人にだけ知らせる
+setInterval(() => {
+  for (const [ws, p] of players) {
+    const msg = JSON.stringify({ type: 'ink', ...inkOf(p.owner) });
+    if (ws.ink !== msg && ws.readyState === 1) ws.send(ws.ink = msg);
+  }
+}, 500);
+
 function spawnPoint(owner) {
   for (const s of species.values()) if (s.owner === owner && s.nest > 0) return { x: s.x, y: s.y };
   const busy = [...species.values(), ...players.values()].filter(o => o.owner !== owner);
   let best = { x: 0, y: 0 }, bestGap = -1;
   for (let i = 0; i < 100; i++) {
     const x = Math.round((Math.random() * 2 - 1) * SPAWN_RANGE), y = Math.round((Math.random() * 2 - 1) * SPAWN_RANGE);
-    if (insideOther(x + ',' + y, owner) || V.hits((a, b) => pixels.has(a + ',' + b), x, y).length) continue;
+    if (insideOther(x + ',' + y, owner) || V.hits(isSolid, x, y).length) continue;
     const gap = Math.min(Infinity, ...busy.map(o => Math.hypot(o.x - x, o.y - y)));
     if (gap > SPAWN_GAP) return { x, y };
     if (gap > bestGap) { best = { x, y }; bestGap = gap; }
@@ -253,6 +274,7 @@ async function login(ws, m) {
     pixels: Array.from(pixels, ([k, c]) => [...k.split(',').map(Number), c, pixelOwner.get(k) || 0]),
     players: Array.from(players.values()),
     villages: publicVillages(),
+    ink: inkOf(a.id),
     fields: publicFields(),
     attack: [...species.values()].find(s => s.owner === a.id)?.attack || null
   }));
@@ -350,7 +372,7 @@ function eraseSource(sprite, center) {
   const erased = [];
   sprite.data.forEach((c, i) => {
     const x = x0 + i % sprite.w, y = y0 + Math.floor(i / sprite.w), key = x + ',' + y;
-    if (c && pixels.get(key) === c && !locked(key, center.owner) && (pixelOwner.get(key) ?? center.owner) === center.owner) {
+    if (c && pixels.get(key)?.slice(0, 7) === c && !locked(key, center.owner) && (pixelOwner.get(key) ?? center.owner) === center.owner) {
       pixels.delete(key); pixelOwner.delete(key); erased.push([x, y]);
     }
   });
@@ -417,7 +439,7 @@ function tick(dt) {
       } else {
         const a = Math.random() * Math.PI * 2, r = 8 + Math.random() * (RANGES[s.range] - 5);
         const spot = { x: s.x + Math.cos(a) * r, y: s.y + Math.sin(a) * r };
-        if (!pixels.has(Math.floor(spot.x) + ',' + Math.floor(spot.y))) food.push(spot);
+        if (!isSolid(Math.floor(spot.x), Math.floor(spot.y))) food.push(spot);
       }
     }
     if (s.birth <= 0) {
@@ -461,11 +483,20 @@ function tick(dt) {
         // 村の中にいるときは、村の中のエサだけを狙う
         if (atHome && !village.inside.has(Math.floor(f.x) + ',' + Math.floor(f.y))) continue;
         const d = dist(c, f);
-        if (d < best && V.canSee(atHome ? (x, y) => pixels.has(x + ',' + y) : solid, c, f)) { meal = f; best = d; }
+        if (d < best && V.canSee(atHome ? isSolid : solid, c, f)) { meal = f; best = d; }
       }
     }
 
     let target = enemy || nest || meal;
+    let craft = null;
+    if (job === 'maker' && !leader && !raid && !enemy && c.s.nest > 0) {   // 墨職人：巣の近くでインクを作る
+      if (dist(c, c.s) > 12) craft = c.s;
+      else {
+        craft = { x: c.x, y: c.y };
+        const a = byId.get(c.s.owner);
+        if (a) a.made = (a.made || 0) + dt * INK_RATE;
+      }
+    }
     let waiting = false, repair = null;
     const farm = job === 'farmer' && !leader && !raid && !enemy ? farming(c, dt) : null;
     if (job === 'builder' && !enemy && !leader) {   // 大工：壊れた城壁、次に巣を直す
@@ -490,6 +521,7 @@ function tick(dt) {
     else if (raid) target = enemy || nest || (dist(c, raid) > 12 ? raid : null);
     else if (repair) target = repair;
     else if (farm) target = farm;
+    else if (craft) target = craft;
     else if (job === 'builder' && !enemy && c.s.nest > 0 && c.s.nest < c.s.nestMax) target = c.s;
     else if (job === 'guard' && !enemy && c.s.nest > 0 && dist(c, c.s) > 14) target = c.s;
     else if (temper === 'timid' && enemy) target = { x: c.x * 2 - enemy.x, y: c.y * 2 - enemy.y }; // 逃げる
@@ -512,7 +544,7 @@ function tick(dt) {
       const d = dist(c, o);
       if (o === c || o.s !== c.s || d >= 3) continue;
       const a = d ? Math.atan2(c.y - o.y, c.x - o.x) : Math.random() * Math.PI * 2;
-      const push = V.move((x, y) => pixels.has(x + ',' + y), c, Math.cos(a) * dt * 8, Math.sin(a) * dt * 8);
+      const push = V.move(isSolid, c, Math.cos(a) * dt * 8, Math.sin(a) * dt * 8);
       c.x = push.x; c.y = push.y;
     }
 
@@ -523,7 +555,7 @@ function tick(dt) {
       const outing = farm && !village?.inside.has(Math.floor(farm.x) + ',' + Math.floor(farm.y));
       const stay = atHome && !enemy && !nest && !leader && !repair && !raid && !outing;
       const pace = c.s.st.speed * (marching ? 2 : 1) * dt;
-      const next = V.move(stay ? (x, y) => pixels.has(x + ',' + y) : solid, c, c.vx * pace, c.vy * pace);
+      const next = V.move(stay ? isSolid : solid, c, c.vx * pace, c.vy * pace);
       c.x = next.x; c.y = next.y;
       if (next.blocked.length) {
         if (!target) c.turn = 0;
@@ -721,13 +753,15 @@ function handle(ws, m) {
     broadcast({ type: 'sprite', id: p.id, sprite }, ws);
   } else if (m.type === 'draw') {
     if (!Array.isArray(m.pts) || m.pts.length > 200) return;
-    if (m.color !== null && !isColor(m.color)) return;
+    if (m.color !== null && !isInk(m.color)) return;
     const now = Date.now();
     if (now - ws.windowStart > 1000) { ws.windowStart = now; ws.dots = 0; }
     ws.dots += m.pts.length;
     if (ws.dots > MAX_DOTS_PER_SEC) return;
 
     const applied = [], rejected = [];
+    let empty = false;
+    const { limit } = inkOf(p.owner);
     for (const pt of m.pts) {
       if (!Array.isArray(pt) || !isCell(pt[0]) || !isCell(pt[1])) continue;
       const key = pt[0] + ',' + pt[1];
@@ -737,18 +771,23 @@ function handle(ws, m) {
         rejected.push([pt[0], pt[1], pixels.get(key) || null, holder || 0]);
         continue;
       }
-      const had = pixels.has(key);
+      if (m.color !== null && !holder && inkUsed.get(p.owner) >= limit) {   // インク切れ
+        rejected.push([pt[0], pt[1], pixels.get(key) || null, 0]);
+        empty = true;
+        continue;
+      }
+      const had = V.blocks(pixels, key);
       if (m.color === null) pixels.delete(key);
       else if (pixels.has(key) || pixels.size < MAX_PIXELS) pixels.set(key, m.color);
       else continue;
       if (m.color === null) pixelOwner.delete(key); else pixelOwner.set(key, p.owner);
       broken.delete(key);
       wallDamage.delete(key);
-      if (had !== (m.color !== null)) touched(key, m.color !== null);   // 色の塗り替えは影響なし
+      if (had !== V.blocks(pixels, key)) touched(key, !had);   // 色の塗り替えは影響なし
       applied.push([pt[0], pt[1]]);
     }
     if (applied.length) broadcast({ type: 'draw', pts: applied, color: m.color, owner: p.owner }, ws);
-    if (rejected.length) ws.send(JSON.stringify({ type: 'revert', pts: rejected }));
+    if (rejected.length) ws.send(JSON.stringify({ type: 'revert', pts: rejected, empty }));
   }
 }
 
