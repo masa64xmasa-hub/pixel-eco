@@ -4,6 +4,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const V = require('./village');
+const makeSocial = require('./social');
 
 const PORT = process.env.PORT || 3000;
 const LIMIT = 1000000;          // 座標の上限（実質無限）
@@ -35,7 +36,7 @@ const broken = new Map();       // 壊された城壁 "x,y" -> { color, owner }�
 const JOBS = ['none', 'farmer', 'soldier', 'builder', 'guard', 'maker'];
 const INK_RATE = 1;   // 墨職人1人が1秒に作る量
 const ATTACK_TIME = 3 * 60000;   // 出撃は3分で自動的に引き上げ
-const SPAWN_RANGE = 1500, SPAWN_GAP = 250;   // 出現する広さと、他の人から空ける距離
+const SPAWN_RANGE = 8000, SPAWN_GAP = 800;   // 出現する広さと、他の人から空ける距離
 const villages = new Map();     // 種id -> 村
 const wallOwners = new Map();   // 城壁のドット "x,y" -> Set(持ち主)
 const wallDamage = new Map();   // "x,y" -> 受けたダメージ
@@ -79,7 +80,8 @@ const creatures = new Map();  // id -> 生き物
 // 自分の村の城壁は通れる（持ち主と、その生き物）
 const solidFor = owner => (x, y) => {
   const k = x + ',' + y;
-  return V.blocks(pixels, k) && pixelOwner.get(k) !== owner && !wallOwners.get(k)?.has(owner);
+  if (!V.blocks(pixels, k) || social.allied(owner, pixelOwner.get(k))) return false;   // 同盟国の壁も通れる
+  return ![...wallOwners.get(k) || []].some(o => social.allied(owner, o));
 };
 // 他の人の村の内側か
 function insideOther(k, owner) {
@@ -189,10 +191,34 @@ function inkOf(owner) {
 // 使用量が変わった人にだけ知らせる
 setInterval(() => {
   for (const [ws, p] of players) {
-    const msg = JSON.stringify({ type: 'ink', ...inkOf(p.owner) });
+    const msg = JSON.stringify({ type: 'ink', ...inkOf(p.owner), food: byId.get(p.owner)?.food || 0 });
     if (ws.ink !== msg && ws.readyState === 1) ws.send(ws.ink = msg);
   }
 }, 500);
+
+// 歩いて触れた野生のエサと、実った自分の畑を持ち帰る
+function pickUp(p) {
+  const a = byId.get(p.owner);
+  if (!a || (a.food || 0) >= social.BAG_MAX) return;
+  const i = food.findIndex(f => Math.abs(f.x - p.x) < 3 && Math.abs(f.y - p.y) < 3);
+  if (i >= 0) { food.splice(i, 1); a.food = (a.food || 0) + 1; }
+  for (const f of fields.values()) {
+    if (f.owner !== p.owner || f.growth < GROW_TIME || !inField(f, p)) continue;
+    f.growth = 0;
+    a.food = Math.min(social.BAG_MAX, (a.food || 0) + Math.max(2, Math.min(12, Math.floor(f.w * f.h / 25))));
+  }
+}
+// まわりの自分の住民に、持っているエサを配る
+function feed(p) {
+  const a = byId.get(p.owner);
+  let count = 0;
+  for (const c of [...creatures.values()].filter(c => c.s.owner === p.owner && dist(c, p) < 30 && c.hp < c.max * 0.95).sort((x, y) => x.hp / x.max - y.hp / y.max)) {
+    if (!(a.food > 0)) break;
+    a.food--; c.hp = Math.min(c.max, c.hp + 30); gainXp(c, 1); count++;
+    gifts.push([Math.round(c.x), Math.round(c.y)]);
+  }
+  return count ? `${count}匹にエサをあげました。` : a.food > 0 ? '近くにお腹を空かせた住民がいません。' : 'エサを持っていません。歩いて拾えます。';
+}
 
 function spawnPoint(owner) {
   for (const s of species.values()) if (s.owner === owner && s.nest > 0) return { x: s.x, y: s.y };
@@ -252,7 +278,9 @@ function updateVillages() {
 setInterval(updateVillages, 1000);
 
 // 敵の生き物が壁をかじる。村の段階が高いほど壊れにくい
-function damageWall(k, atk) {
+function damageWall(k, atk, by) {
+  // 条約を結んでいる国の壁は壊さない
+  if (social.friendly(by, pixelOwner.get(k)) || [...wallOwners.get(k) || []].some(o => social.friendly(by, o))) return;
   let level = 0;
   for (const [id, v] of villages) if (v.walls.has(k)) level = Math.max(level, V.tier(species.get(id)?.prosper || 0));
   const d = (wallDamage.get(k) || 0) + atk;
@@ -324,13 +352,25 @@ async function login(ws, m) {
     pixels: Array.from(pixels, ([k, c]) => [...k.split(',').map(Number), c, pixelOwner.get(k) || 0]),
     players: Array.from(players.values()),
     villages: publicVillages(),
-    ink: inkOf(a.id),
+    ink: { ...inkOf(a.id), food: a.food || 0 },
+    diplo: social.stateFor(a.id),
+    chat: social.history(a.id),
     fields: publicFields(),
     attack: [...species.values()].find(s => s.owner === a.id)?.attack || null
   }));
   players.set(ws, p);
   broadcast({ type: 'join', player: p }, ws);
 }
+
+// --- 国交とチャット ---
+const social = makeSocial({ accounts, byId, species, players, news: text => news(text), inkOf: id => inkOf(id),
+  changed: () => { saveAccounts(); saveWorld(); } });
+setInterval(() => {
+  for (const [ws, p] of players) {
+    const msg = JSON.stringify(social.stateFor(p.owner));
+    if (ws.diplo !== msg && ws.readyState === 1) ws.send(ws.diplo = msg);
+  }
+}, 1000);
 
 function ranking() {
   const rows = new Map([...accounts.values()].map(a => [a.id, { name: a.name, kills: a.kills, broken: a.broken, pop: 0, level: 0 }]));
@@ -519,13 +559,17 @@ function tick(dt) {
     let enemy = null, nest = null, meal = null;
     let best = job === 'soldier' ? Math.max(35, TEMPERS[temper]) : job === 'guard' ? Math.max(25, TEMPERS[temper]) : TEMPERS[temper];
     if (raid) best = Math.max(best, 20);
+    if (raid && c.hp < c.max * 0.6) {   // 出撃中にお腹が空いたら、持ってきたエサを食べる
+      const a = byId.get(c.s.owner);
+      if (a?.food > 0) { a.food--; c.hp = Math.min(c.max, c.hp + 30); gifts.push([Math.round(c.x), Math.round(c.y)]); }
+    }
     for (const o of creatures.values()) {
       const d = dist(c, o);
-      if (o.s.owner !== c.s.owner && d < best && V.canSee(solid, c, o)) { enemy = o; best = d; }
+      if (!social.friendly(c.s.owner, o.s.owner) && d < best && V.canSee(solid, c, o)) { enemy = o; best = d; }
     }
     // おだやか・おくびょうは、集合中でなければ巣を襲わない
     if (!enemy && (leader || raid || temper === 'normal' || temper === 'aggressive')) for (const s of species.values()) {
-      if (s.owner !== c.s.owner && s.nest > 0 && dist(c, s) < (raid ? 45 : temper === 'aggressive' ? 35 : 20)) { nest = s; break; }
+      if (!social.friendly(c.s.owner, s.owner) && s.nest > 0 && dist(c, s) < (raid ? 45 : temper === 'aggressive' ? 35 : 20)) { nest = s; break; }
     }
     if (!enemy && !nest) {
       best = atHome ? 60 : 25;
@@ -614,7 +658,7 @@ function tick(dt) {
         // こうげき的な生き物と集合中の生き物は、道をふさぐ壁をかじる
         else if ((temper === 'aggressive' || leader || raid) && c.cool <= 0) {
           c.cool = 1;
-          if (pixels.has(next.blocked[0])) damageWall(next.blocked[0], atk);
+          if (pixels.has(next.blocked[0])) damageWall(next.blocked[0], atk, c.s.owner);
         } else if (temper !== 'aggressive' && !leader && !raid) {
           const a = Math.random() * Math.PI * 2;
           c.vx = Math.cos(a); c.vy = Math.sin(a); c.detour = c.turn = 1;
@@ -715,7 +759,8 @@ const saveWorld = () => {
     species: [...species.values()],
     creatures: [...creatures.values()].map(c => ({ ...c, s: c.s.id })),
     broken: [...broken],
-    fields: [...fields.values()]
+    fields: [...fields.values()],
+    social: social.save()
   }));
   return enqueue(async () => {
     if (!pixelsChanged) return;
@@ -733,6 +778,7 @@ async function loadAll() {
     for (const s of world.species) species.set(s.id, s);
     for (const [k, w] of world.broken || []) broken.set(k, w);
     for (const f of world.fields || []) fields.set(f.id, f);
+    social.load(world.social);
     for (const c of world.creatures) if (species.has(c.s)) creatures.set(c.id, { ...c, s: species.get(c.s) });
   }
   for (const [k, c, o] of dots || []) { pixels.set(k, c); if (o) pixelOwner.set(k, o); }
@@ -781,8 +827,13 @@ function handle(ws, m) {
   } else if (m.type === 'attack') {
     const mine = [...species.values()].filter(s => s.owner === p.owner);
     if (!m.stop && (!isCoord(m.x) || !isCoord(m.y) || !mine.length)) return;
-    for (const s of mine) s.attack = m.stop ? null : { x: m.x, y: m.y, until: Date.now() + ATTACK_TIME };
+    // 遠いほど、行き着くまでの時間を足す
+    for (const s of mine) s.attack = m.stop ? null : { x: m.x, y: m.y, until: Date.now() + ATTACK_TIME + dist(s, m) / Math.max(5, s.st.speed * 2) * 1000 };
     ws.send(JSON.stringify({ type: 'attack', at: mine[0]?.attack || null }));
+  } else if (m.type === 'feed') {
+    ws.send(JSON.stringify({ type: 'news', text: feed(p) }));
+  } else if (social.handle(ws, p, m)) {
+    return;
   } else if (m.type === 'job') {
     const c = creatures.get(m.id);
     if (c && c.s.owner === p.owner && JOBS.includes(m.job)) c.job = m.job;
@@ -794,6 +845,7 @@ function handle(ws, m) {
     p.rally = Date.now() + 10000;
   } else if (m.type === 'move' && isCoord(m.x) && isCoord(m.y)) {
     p.x = m.x; p.y = m.y;
+    pickUp(p);
     broadcast({ type: 'move', id: p.id, x: p.x, y: p.y }, ws);
   } else if (m.type === 'delete') {
     deleteSpecies(p, m);
