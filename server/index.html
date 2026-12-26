@@ -533,6 +533,7 @@
         placed = true;
         m.pixels.forEach(([x, y, c, o]) => setPixel(x, y, c, o));
         m.players.forEach(addPlayer);
+        viewSent = null;
         owner = m.owner; species.clear(); creatures.clear();
         m.species.forEach(addSpecies);
         setVillages(m.villages || []);
@@ -554,9 +555,9 @@
       else if (m.type === 'extinct') species.delete(m.id);
       else if (m.type === 'news') say(m.text);
       else if (m.type === 'world') {
-        m.species.forEach(([id, hp, max, level]) => Object.assign(species.get(id) || {}, { hp, max, level }));
+        m.species.forEach(([id, hp, max, level, count]) => Object.assign(species.get(id) || {}, { hp, max, level, count }));
         const now = performance.now();
-        gapMs += (Math.min(600, now - lastWorld) - gapMs) * 0.2; lastWorld = now;
+        gapMs += (Math.min(1200, now - lastWorld) - gapMs) * (inMap() ? 1 : 0.2); lastWorld = now;
         creatures = new Map(m.creatures.map(([id, sid, x, y, hp, level, job, carry]) => {
           const old = creatures.get(id), from = old || { x, y };
           return [id, { sid, anim: old ? old.anim : {}, fx: from.x, fy: from.y, tx: x, ty: y, x: from.x, y: from.y, t0: now, hp, level, job, carry }];
@@ -1045,11 +1046,9 @@
   }
   function drawMarks(W, H, ox, oy) {
     const dot = (x, y, r, color) => { ctx.fillStyle = color; ctx.beginPath(); ctx.arc(ox + x * cell, oy + y * cell, r, 0, Math.PI * 2); ctx.fill(); };
-    const count = new Map();
     for (const c of creatures.values()) {
       const s = species.get(c.sid);
       if (!s) continue;
-      count.set(c.sid, (count.get(c.sid) || 0) + 1);
       dot(c.x, c.y, 2, hue(s.owner));
     }
     for (const s of species.values()) {
@@ -1356,6 +1355,20 @@
     ctx.restore();
   }
 
+  // サーバーに画面の範囲を知らせる。サーバーはこの近くの生き物だけを送ってくる
+  const VIEW_MARGIN = 40;
+  let viewSent = null, viewAt = 0;
+  function sendView(now) {
+    if (!loggedIn || now - viewAt < 100) return;
+    const c = cam(), map = inMap();
+    const hw = Math.ceil(innerWidth / 2 / cell) + VIEW_MARGIN, hh = Math.ceil(innerHeight / 2 / cell) + VIEW_MARGIN;
+    const v = viewSent;
+    if (v && v.map === map && Math.abs(v.x - c.x) < 8 && Math.abs(v.y - c.y) < 8 &&
+      Math.abs(v.hw - hw) <= v.hw * 0.05 && Math.abs(v.hh - hh) <= v.hh * 0.05) return;
+    viewSent = { x: c.x, y: c.y, hw, hh, map }; viewAt = now;
+    send({ type: 'view', ...viewSent });
+  }
+
   function update(dt, now) {
     const has = (...k) => k.some(c => keys.has(c));
     let dx = has('KeyD','ArrowRight') - has('KeyA','ArrowLeft');
@@ -1386,6 +1399,7 @@
       send({ type: 'move', x: me.x, y: me.y });
       me.sx = me.x; me.sy = me.y; sent = now;
     }
+    sendView(now);
     walk(me.anim ||= {}, me.x, me.y, dt, me.img.height);
     dust.forEach(d => d.life -= dt);
     gifts.forEach(g => g.life -= dt); gifts = gifts.filter(g => g.life > 0);
@@ -1612,8 +1626,9 @@
 
     $('forces').hidden = !inMap() || !species.size;
     if (!$('forces').hidden) {
-      const rows = [...species.values()].sort((a, b) => (troops.get(b.id) || 0) - (troops.get(a.id) || 0)).slice(0, 8)
-        .map(s => [hue(s.owner), `${s.title}（${s.name}） ${RANKS[(villages.find(v => v.id === s.id)?.level) - 1] || '野営'} ${troops.get(s.id) || 0}匹`]);
+      const size = s => s.count ?? troops.get(s.id) ?? 0;   // 画面外の分も含む数はサーバーが送る
+      const rows = [...species.values()].sort((a, b) => size(b) - size(a)).slice(0, 8)
+        .map(s => [hue(s.owner), `${s.title}（${s.name}） ${RANKS[(villages.find(v => v.id === s.id)?.level) - 1] || '野営'} ${size(s)}匹`]);
       const sign = rows.join();
       if (sign !== listed) {
         listed = sign;

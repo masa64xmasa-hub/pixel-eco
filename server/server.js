@@ -725,18 +725,50 @@ function tick(dt) {
   }
 }
 
+// --- 世界の送信：相手の画面の近くだけを送る ---
+const VIEW_DEFAULT = 600;   // 画面の範囲が届いていないときの半径
+const VIEW_MAX = 2500;
+const GUARD_RADIUS = 60;    // 自分の巣のまわりの敵は、画面の外でも送る（敵襲の知らせ用）
+const MAP_EVERY = 5;        // 戦況図は全体を送るかわりに、回数を 1/5 にする
+const BACKLOG = 65536;      // 受け取りが追いつかない端末には、その回を送らない
+
+function setView(ws, m) {
+  if (!isCoord(m.x) || !isCoord(m.y)) return;
+  const half = v => Number.isFinite(v) ? Math.max(20, Math.min(VIEW_MAX, v)) : VIEW_DEFAULT;
+  const map = m.map === true;
+  if (map && !ws.view?.map) ws.mapWait = 0;   // 開いた直後はすぐ全体を送る
+  ws.view = { x: m.x, y: m.y, hw: half(m.hw), hh: half(m.hh), map };
+}
+
+function sendWorld() {
+  const count = new Map();
+  const rows = [...creatures.values()].map(c => {
+    count.set(c.s.id, (count.get(c.s.id) || 0) + 1);
+    return { x: c.x, y: c.y, owner: c.s.owner,
+      json: JSON.stringify([c.id, c.s.id, +c.x.toFixed(1), +c.y.toFixed(1), c.hp / c.max, c.level, JOBS.indexOf(c.job || 'none'), c.job === 'farmer' ? c.carry || 0 : 0]) };
+  });
+  const head = JSON.stringify([...species.values()].map(s => [s.id, Math.max(0, s.nest), s.nestMax, s.level, count.get(s.id) || 0]));
+  const growth = JSON.stringify([...fields.values()].map(f => [f.id, +(f.growth / GROW_TIME).toFixed(2)]));
+  const fed = gifts.splice(0);
+  const nests = [...species.values()].filter(s => s.nest > 0);
+  for (const [ws, p] of players) {
+    if (ws.readyState !== 1 || ws.bufferedAmount > BACKLOG) continue;
+    const v = ws.view || { x: p.x, y: p.y, hw: VIEW_DEFAULT, hh: VIEW_DEFAULT };
+    if (v.map && (ws.mapWait = (ws.mapWait ?? 0) - 1) >= 0) continue;
+    if (v.map) ws.mapWait = MAP_EVERY - 1;
+    const inView = (x, y) => Math.abs(x - v.x) <= v.hw && Math.abs(y - v.y) <= v.hh;
+    const mine = nests.filter(s => s.owner === p.owner);
+    const list = rows.filter(r => v.map || r.owner === p.owner || inView(r.x, r.y) ||
+      mine.some(s => Math.abs(r.x - s.x) <= GUARD_RADIUS && Math.abs(r.y - s.y) <= GUARD_RADIUS));
+    const near = v.map ? [] : food.filter(f => inView(f.x, f.y)).map(f => [Math.round(f.x), Math.round(f.y)]);
+    ws.send(`{"type":"world","species":${head},"creatures":[${list.map(r => r.json).join()}],"fields":${growth},"gifts":${JSON.stringify(fed.filter(([x, y]) => inView(x, y)))},"food":${JSON.stringify(near)}}`);
+  }
+}
+
 let frame = 0;
 setInterval(() => {
   tick(0.1);
-  if (++frame % 2) return;
-  broadcast({
-    type: 'world',
-    species: [...species.values()].map(s => [s.id, Math.max(0, s.nest), s.nestMax, s.level]),
-    creatures: [...creatures.values()].map(c => [c.id, c.s.id, +c.x.toFixed(1), +c.y.toFixed(1), c.hp / c.max, c.level, JOBS.indexOf(c.job || 'none'), c.job === 'farmer' ? c.carry || 0 : 0]),
-    fields: [...fields.values()].map(f => [f.id, +(f.growth / GROW_TIME).toFixed(2)]),
-    gifts: gifts.splice(0),
-    food: food.map(f => [Math.round(f.x), Math.round(f.y)])
-  });
+  if (++frame % 2 === 0) sendWorld();
 }, 100);
 
 // --- 保存（Supabase。環境変数がなければ手元のファイル） ---
@@ -880,6 +912,8 @@ function handle(ws, m) {
     ws.send(JSON.stringify({ type: 'spawn', ...at }));
   } else if (m.type === 'rally') {
     p.rally = Date.now() + 10000;
+  } else if (m.type === 'view') {
+    setView(ws, m);
   } else if (m.type === 'move' && isCoord(m.x) && isCoord(m.y)) {
     // 瞬間移動した直後は拾えない
     const near = Math.abs(m.x - p.x) < 12 && Math.abs(m.y - p.y) < 12;
