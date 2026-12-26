@@ -108,6 +108,47 @@ function createField(p, m) {
   broadcast({ type: 'fields', list: publicFields() });
 }
 
+// 畑のうち、c からいちばん早く着ける地点（端から2マス内側）
+const entry = (f, c) => ({
+  x: Math.max(f.x + 2, Math.min(f.x + f.w - 2, c.x)),
+  y: Math.max(f.y + 2, Math.min(f.y + f.h - 2, c.y))
+});
+
+// 「歩く時間＋実るまで待つ時間＋届ける時間」がいちばん短い畑を選ぶ
+function pickField(c) {
+  const speed = c.s.st.speed;
+  let hungry = null, low = 0.95;
+  for (const o of creatures.values()) {
+    if (o !== c && o.s === c.s && o.job !== 'farmer' && o.hp / o.max < low) { hungry = o; low = o.hp / o.max; }
+  }
+  let best = null, bestTime = Infinity, current = null, currentTime = Infinity;
+  for (const f of fields.values()) {
+    if (f.owner !== c.s.owner || (c.carry && f.growth >= GROW_TIME)) continue;
+    const at = entry(f, c);
+    const walk = inField(f, c) ? 0 : dist(c, at) / speed;
+    if (walk * speed > 300) continue;
+    let helpers = 0, rival = Infinity;   // 同じ畑にいる仲間と、先に収穫しそうな仲間
+    for (const o of creatures.values()) {
+      if (o === c || o.job !== 'farmer' || o.s.owner !== c.s.owner || o.goal !== f.id) continue;
+      if (inField(f, o)) helpers++;
+      if (!o.carry) rival = Math.min(rival, o.eta ?? Infinity);
+    }
+    const left = GROW_TIME - f.growth;
+    // 仲間がいる畑は、歩いている間も育ち、着いてからは2人以上で早く実る
+    const grown = helpers ? Math.max(0, left - walk * helpers) / (helpers + 1) : left;
+    let time = walk + grown;
+    // 仲間が先に収穫するなら、次に実るまで待つことになる
+    if (!c.carry && rival < time) time = Math.max(walk, rival) + GROW_TIME;
+    const total = time + (hungry ? dist(at, hungry) / speed : 0);
+    if (total < bestTime) { best = f; bestTime = total; c.nextEta = time; }
+    if (f.id === c.goal) { current = f; currentTime = total; c.curEta = time; }
+  }
+  // 少しの差では行き先を変えない（行ったり来たりを防ぐ）
+  if (current && bestTime > currentTime * 0.8) { c.eta = c.curEta; return current; }
+  c.eta = c.nextEta;
+  return best;
+}
+
 // 農民の仕事。向かう場所を返す（仕事がなければ null）
 function farming(c, dt) {
   c.carry = c.carry || 0;
@@ -125,17 +166,14 @@ function farming(c, dt) {
         gainXp(hungry, 1);
         gifts.push([Math.round(hungry.x), Math.round(hungry.y)]);
       }
+      c.goal = null;
       return hungry;
     }
   }
-  let field = null, near = 300;
-  for (const f of fields.values()) {
-    if (f.owner !== c.s.owner || (c.carry && f.growth >= GROW_TIME)) continue;
-    const d = Math.hypot(f.x + f.w / 2 - c.x, f.y + f.h / 2 - c.y);
-    if (d < near) { near = d; field = f; }
-  }
+  const field = pickField(c);
+  c.goal = field?.id ?? null;
   if (!field) return null;
-  if (!inField(field, c)) return { x: field.x + field.w / 2, y: field.y + field.h / 2 };
+  if (!inField(field, c)) return entry(field, c);   // 中心ではなく、いちばん近い端から入る
   field.growth = Math.min(GROW_TIME, field.growth + dt);
   if (field.growth >= GROW_TIME && !c.carry) {   // 収穫：広い畑ほどたくさん取れる
     c.carry = Math.max(2, Math.min(12, Math.floor(field.w * field.h / 25)));
@@ -510,6 +548,7 @@ function tick(dt) {
       }
     }
     let waiting = false, repair = null;
+    if (job !== 'farmer' || leader || raid || enemy) c.goal = null;
     const farm = job === 'farmer' && !leader && !raid && !enemy ? farming(c, dt) : null;
     if (job === 'builder' && !enemy && !leader) {   // 大工：壊れた城壁、次に巣を直す
       let near = 150;
