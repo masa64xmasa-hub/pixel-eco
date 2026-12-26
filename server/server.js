@@ -18,6 +18,7 @@ let nextId = 1;
 const pixelOwner = new Map();   // "x,y" -> 描いた人
 const broken = new Map();       // 壊された城壁 "x,y" -> { color, owner }（大工が直す）
 const JOBS = ['none', 'farmer', 'soldier', 'builder', 'guard'];
+const ATTACK_TIME = 3 * 60000;   // 出撃は3分で自動的に引き上げ
 const SPAWN_RANGE = 1500, SPAWN_GAP = 250;   // 出現する広さと、他の人から空ける距離
 const villages = new Map();     // 種id -> 村
 const wallOwners = new Map();   // 城壁のドット "x,y" -> Set(持ち主)
@@ -195,7 +196,8 @@ async function login(ws, m) {
     species: [...species.values()].map(publicSpecies),
     pixels: Array.from(pixels, ([k, c]) => [...k.split(',').map(Number), c, pixelOwner.get(k) || 0]),
     players: Array.from(players.values()),
-    villages: publicVillages()
+    villages: publicVillages(),
+    attack: [...species.values()].find(s => s.owner === a.id)?.attack || null
   }));
   players.set(ws, p);
   broadcast({ type: 'join', player: p }, ws);
@@ -379,16 +381,22 @@ function tick(dt) {
 
     // 近くの敵 > 敵の巣 > エサ の順に狙う
     const temper = c.s.temper, range = RANGES[c.s.range], leader = rallies.get(c.s.owner);
+    if (c.s.attack && c.s.attack.until < now) c.s.attack = null;
+    // 出撃中（衛兵は残る。集合がかかっている間は集合が優先）
+    const raid = !leader && c.job !== 'guard' ? c.s.attack : null;
+    const marching = raid && dist(c, raid) > 30;   // 遠くへ向かう間は空腹にならず、足が速い
+    if (marching) c.hp = Math.min(c.max, c.hp + dt * (atHome ? 0.4 : 0.8));
     const job = c.job || 'none', village = villages.get(c.s.id);
     let enemy = null, nest = null, meal = null;
     let best = job === 'soldier' ? Math.max(35, TEMPERS[temper]) : job === 'guard' ? Math.max(25, TEMPERS[temper]) : TEMPERS[temper];
+    if (raid) best = Math.max(best, 20);
     for (const o of creatures.values()) {
       const d = dist(c, o);
       if (o.s.owner !== c.s.owner && d < best && V.canSee(solid, c, o)) { enemy = o; best = d; }
     }
     // おだやか・おくびょうは、集合中でなければ巣を襲わない
-    if (!enemy && (leader || temper === 'normal' || temper === 'aggressive')) for (const s of species.values()) {
-      if (s.owner !== c.s.owner && s.nest > 0 && dist(c, s) < (temper === 'aggressive' ? 35 : 20)) { nest = s; break; }
+    if (!enemy && (leader || raid || temper === 'normal' || temper === 'aggressive')) for (const s of species.values()) {
+      if (s.owner !== c.s.owner && s.nest > 0 && dist(c, s) < (raid ? 45 : temper === 'aggressive' ? 35 : 20)) { nest = s; break; }
     }
     if (!enemy && !nest) {
       best = atHome ? 60 : 25;
@@ -425,6 +433,7 @@ function tick(dt) {
       waiting = !enemy && dist(c, leader) <= 6;
       target = enemy && dist(c, leader) <= 20 ? enemy : waiting ? null : leader;
     }
+    else if (raid) target = enemy || nest || (dist(c, raid) > 12 ? raid : null);
     else if (repair) target = repair;
     else if (job === 'builder' && !enemy && c.s.nest > 0 && c.s.nest < c.s.nestMax) target = c.s;
     else if (job === 'guard' && !enemy && c.s.nest > 0 && dist(c, c.s) > 14) target = c.s;
@@ -455,16 +464,17 @@ function tick(dt) {
     const atk = c.s.st.atk * (1 + (c.level - 1) * 0.25) * (job === 'soldier' ? 1.4 : 1);
     if (!target || dist(c, target) > 1.5) {
       // 村の中にいて戦いも集合もないときは、城壁の内側で暮らす
-      const stay = atHome && !enemy && !nest && !leader && !repair;
-      const next = V.move(stay ? (x, y) => pixels.has(x + ',' + y) : solid, c, c.vx * c.s.st.speed * dt, c.vy * c.s.st.speed * dt);
+      const stay = atHome && !enemy && !nest && !leader && !repair && !raid;
+      const pace = c.s.st.speed * (marching ? 2 : 1) * dt;
+      const next = V.move(stay ? (x, y) => pixels.has(x + ',' + y) : solid, c, c.vx * pace, c.vy * pace);
       c.x = next.x; c.y = next.y;
       if (next.blocked.length) {
         if (!target) c.turn = 0;
         // こうげき的な生き物と集合中の生き物は、道をふさぐ壁をかじる
-        else if ((temper === 'aggressive' || leader) && c.cool <= 0) {
+        else if ((temper === 'aggressive' || leader || raid) && c.cool <= 0) {
           c.cool = 1;
           if (pixels.has(next.blocked[0])) damageWall(next.blocked[0], atk);
-        } else if (temper !== 'aggressive' && !leader) {
+        } else if (temper !== 'aggressive' && !leader && !raid) {
           const a = Math.random() * Math.PI * 2;
           c.vx = Math.cos(a); c.vy = Math.sin(a); c.detour = c.turn = 1;
         }
@@ -613,6 +623,11 @@ function handle(ws, m) {
     ws.send(JSON.stringify(error ? { type: 'news', text: error } : { type: 'nestOk' }));
   } else if (m.type === 'edit') {
     editSpecies(p, m);
+  } else if (m.type === 'attack') {
+    const mine = [...species.values()].filter(s => s.owner === p.owner);
+    if (!m.stop && (!isCoord(m.x) || !isCoord(m.y) || !mine.length)) return;
+    for (const s of mine) s.attack = m.stop ? null : { x: m.x, y: m.y, until: Date.now() + ATTACK_TIME };
+    ws.send(JSON.stringify({ type: 'attack', at: mine[0]?.attack || null }));
   } else if (m.type === 'job') {
     const c = creatures.get(m.id);
     if (c && c.s.owner === p.owner && JOBS.includes(m.job)) c.job = m.job;
