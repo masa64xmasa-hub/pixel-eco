@@ -174,6 +174,7 @@
   const species = new Map();  // id -> 種
   let creatures = new Map(), food = [], owner = 0, gapMs = 200, lastWorld = 0;
   let villages = [], walls = new Map();   // 城壁 "x,y" -> Set(持ち主)
+  const wallChunks = new Map();
   let wallDots = [];   // 描画用に座標へ直しておく
   function setVillages(list) {
     villages = list; walls = new Map(); lands.clear();
@@ -182,6 +183,16 @@
       walls.get(k).add(v.owner);
     }
     wallDots = [...walls].map(([k, owners]) => [k, ...k.split(',').map(Number), owners]);
+    wallChunks.clear();
+    for (const [k, x, y, owners] of wallDots) {
+      if (!pixels.has(k)) continue;
+      const cx = Math.floor(x / CHUNK), cy = Math.floor(y / CHUNK), ck = cx + ',' + cy;
+      let c = wallChunks.get(ck);
+      if (!c) { c = document.createElement('canvas'); c.width = c.height = CHUNK; wallChunks.set(ck, c); }
+      const g = c.getContext('2d');
+      g.fillStyle = owners.has(owner) ? 'rgba(47,91,234,.65)' : 'rgba(239,68,68,.7)';
+      g.fillRect(x - cx * CHUNK, y - cy * CHUNK, 1, 1);
+    }
   }
   // 他人の線と城壁は消せない・塗れない
   const locked = k => (walls.has(k) && !walls.get(k).has(owner)) || (inked.has(k) && inked.get(k) !== owner);
@@ -245,6 +256,7 @@
     const cx = Math.floor(x / CHUNK), cy = Math.floor(y / CHUNK), ck = cx + ',' + cy;
     if (col) pixels.set(x + ',' + y, col); else pixels.delete(x + ',' + y);
     let c = chunks.get(ck);
+    if (!col) wallChunks?.get(ck)?.getContext('2d').clearRect(x - cx * CHUNK, y - cy * CHUNK, 1, 1);
     if (!c) {
       if (!col) return;
       c = document.createElement('canvas');
@@ -948,7 +960,7 @@
   // --- ループ ---
   let prev = performance.now(), sent = 0, dpr = 1;
   function resize() {
-    dpr = devicePixelRatio || 1;
+    dpr = Math.min(devicePixelRatio || 1, 1.5);   // 塗る画素を減らして軽くする
     view.width = innerWidth * dpr; view.height = innerHeight * dpr;
   }
   addEventListener('resize', resize);
@@ -961,7 +973,7 @@
     // 左右に動いたら向きを変える（上下移動では直前の向きを保つ）
     if (Math.abs(dx) > dt) a.face = dx > 0 ? 1 : -1;
     a.puff = (a.puff || 0) - dt;
-    if (a.amp > 0.6 && a.puff <= 0 && dust.length < 200) {
+    if (a.amp > 0.6 && a.puff <= 0 && dust.length < 40) {
       a.puff = 0.12;
       dust.push({ x: x - (a.face || 1) * foot * 0.3, y: y + foot * 0.5, life: 0.4 });
     }
@@ -1068,6 +1080,17 @@
     ctx.fillStyle = gridPattern; ctx.fillRect(0, 0, W, H);
   }
 
+  function drawChunks(layer, W, H, ox, oy) {
+    const size = CHUNK * cell;
+    for (const [key, c] of layer) {   // 描いてある区画のうち、画面に入るものだけ
+      const i = key.indexOf(','), cx = +key.slice(0, i), cy = +key.slice(i + 1);
+      const x0 = Math.round(ox + cx * size), y0 = Math.round(oy + cy * size);
+      if (x0 >= W || y0 >= H || x0 + size <= 0 || y0 + size <= 0) continue;
+      ctx.drawImage(c, x0, y0, Math.round(ox + (cx + 1) * size) - x0, Math.round(oy + (cy + 1) * size) - y0);
+    }
+  }
+
+  let hudAt = 0;
   function render() {
     const W = innerWidth, H = innerHeight;
     const ox = Math.round(W / 2 - cam().x * cell), oy = Math.round(H / 2 - cam().y * cell);
@@ -1079,31 +1102,10 @@
 
     if (inMap()) drawLands(ox, oy);
     drawFields(W, H, ox, oy);
-    const size = CHUNK * cell;
-    if (inMap()) for (const [key, c] of chunks) {   // 引いたときは、描いた区画だけを回る
-      const [cx, cy] = key.split(',').map(Number), x = ox + cx * size, y = oy + cy * size;
-      if (x < W && y < H && x > -size && y > -size) ctx.drawImage(c, x, y, size, size);
-    }
-    else for (let cy = Math.floor(-oy / size); cy * size + oy < H; cy++)
-      for (let cx = Math.floor(-ox / size); cx * size + ox < W; cx++) {
-        const c = chunks.get(cx + ',' + cy);
-        if (!c) continue;
-        const x0 = Math.round(ox + cx * size), y0 = Math.round(oy + cy * size);
-        ctx.drawImage(c, x0, y0, Math.round(ox + (cx + 1) * size) - x0, Math.round(oy + (cy + 1) * size) - y0);
-      }
+    drawChunks(chunks, W, H, ox, oy);
 
-    // 城壁のふち取り（青＝自分、赤＝他の人）
-    ctx.lineWidth = 1;
-    for (const mine of [true, false]) {   // 色ごとに1回の描画にまとめる
-      ctx.beginPath();
-      for (const [k, wx, wy, owners] of wallDots) {
-        const x = ox + wx * cell, y = oy + wy * cell;
-        if (owners.has(owner) !== mine || x < -cell || y < -cell || x > W || y > H || !pixels.has(k)) continue;
-        cell < 4 ? ctx.rect(x, y, Math.max(2, cell), Math.max(2, cell)) : ctx.rect(x + 0.5, y + 0.5, cell - 1, cell - 1);
-      }
-      ctx.strokeStyle = ctx.fillStyle = mine ? '#2f5bea' : '#ef4444';
-      cell < 4 ? ctx.fill() : ctx.stroke();
-    }
+    // 城壁の色づけ（青＝自分、赤＝他の人）。区画の画像にしてあるので、貼るだけ
+    drawChunks(wallChunks, W, H, ox, oy);
 
     if (inMap()) { drawMarks(W, H, ox, oy); return drawTargets(ox, oy); }
 
@@ -1121,7 +1123,7 @@
     for (const d of dust) {
       const r = cell * (1.2 - d.life * 1.8);
       ctx.fillStyle = `rgba(120,130,150,${d.life})`;
-      ctx.beginPath(); ctx.arc(ox + d.x * cell, oy + d.y * cell, r, 0, Math.PI * 2); ctx.fill();
+      ctx.fillRect(ox + d.x * cell - r / 2, oy + d.y * cell - r / 2, r, r);
     }
     for (const s of species.values()) {
       if (s.hp <= 0) continue;
@@ -1194,6 +1196,8 @@
         (Math.abs(last.x - start.x) + 1) * cell, (Math.abs(last.y - start.y) + 1) * cell);
       ctx.setLineDash([]);
     }
+    if (performance.now() - hudAt < 250) return;
+    hudAt = performance.now();
     const mine = [...species.values()].filter(s => s.owner === owner);
     const count = [...creatures.values()].filter(c => species.get(c.sid)?.owner === owner).length;
     const left = Math.max(0, ink.limit - ink.used);
