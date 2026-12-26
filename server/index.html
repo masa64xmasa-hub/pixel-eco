@@ -65,6 +65,7 @@
   <button data-mode="erase">消しゴム</button>
   <button data-mode="rect">四角</button>
   <button data-mode="circle">丸</button>
+  <button data-mode="field">畑</button>
   <button data-size="1" class="on">細</button>
   <button data-size="3">中</button>
   <button data-size="7">太</button>
@@ -248,6 +249,7 @@
         m.species.forEach(addSpecies);
         setVillages(m.villages || []);
         raid = m.attack;
+        fields = m.fields || [];
         $('status').textContent = 'オンライン';
       }
       else if (m.type === 'species') addSpecies(m.species);
@@ -264,11 +266,13 @@
         m.species.forEach(([id, hp, max, level]) => Object.assign(species.get(id) || {}, { hp, max, level }));
         const now = performance.now();
         gapMs += (Math.min(600, now - lastWorld) - gapMs) * 0.2; lastWorld = now;
-        creatures = new Map(m.creatures.map(([id, sid, x, y, hp, level, job]) => {
+        creatures = new Map(m.creatures.map(([id, sid, x, y, hp, level, job, carry]) => {
           const old = creatures.get(id), from = old || { x, y };
-          return [id, { sid, anim: old ? old.anim : {}, fx: from.x, fy: from.y, tx: x, ty: y, x: from.x, y: from.y, t0: now, hp, level, job }];
+          return [id, { sid, anim: old ? old.anim : {}, fx: from.x, fy: from.y, tx: x, ty: y, x: from.x, y: from.y, t0: now, hp, level, job, carry }];
         }));
         food = m.food;
+        (m.fields || []).forEach(([id, g]) => growth.set(id, g));
+        (m.gifts || []).forEach(([x, y]) => gifts.push({ x, y, life: 1 }));
       }
       else if (m.type === 'join') addPlayer(m.player);
       else if (m.type === 'leave') others.delete(m.id);
@@ -278,6 +282,7 @@
         say('他の人の線や村の中には、描いたり消したりできません。');
       }
       else if (m.type === 'attack') raid = m.at;
+      else if (m.type === 'fields') fields = m.list;
       else if (m.type === 'spawn') { me.x = m.x; me.y = m.y; pan.x = pan.y = 0; }
       else {
         const p = others.get(m.id);
@@ -362,16 +367,17 @@
   }
 
   // ドラッグした範囲にぴったり収まる四角・丸を、すき間のない線の集まりにする
-  const shaping = () => mode === 'rect' || mode === 'circle';
+  const shaping = () => mode === 'rect' || mode === 'circle' || mode === 'field';
   const SHAPE_MAX = 240;   // これより大きいと村にできない
-  const limitShape = p => ({
-    x: Math.max(start.x - SHAPE_MAX + 1, Math.min(start.x + SHAPE_MAX - 1, p.x)),
-    y: Math.max(start.y - SHAPE_MAX + 1, Math.min(start.y + SHAPE_MAX - 1, p.y))
-  });
+  const limitShape = p => {
+    const max = mode === 'field' ? 30 : SHAPE_MAX;
+    return { x: Math.max(start.x - max + 1, Math.min(start.x + max - 1, p.x)),
+      y: Math.max(start.y - max + 1, Math.min(start.y + max - 1, p.y)) };
+  };
   function shapeLines(a, b) {
     const x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x), y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y);
     let pts;
-    if (mode === 'rect') pts = [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
+    if (mode !== 'circle') pts = [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }];
     else {
       const rx = (x1 - x0) / 2, ry = (y1 - y0) / 2;
       const n = Math.max(16, Math.ceil(Math.max(rx, ry) * 4));
@@ -476,6 +482,7 @@
     if (pointer.map) { if (e.type === 'pointerup' && !pointer.dragged) chooseTarget(e.clientX, e.clientY); }
     else if (painting()) finishAction();
     else if (mode === 'select') { if (e.type === 'pointerup' && !pointer.dragged) pick(e.clientX, e.clientY); }
+    else if (mode === 'field') { if (e.type === 'pointerup') plough(start, limitShape(toWorld(e))); }
     else if (shaping()) {
       const end = limitShape(toWorld(e));
       if (e.type === 'pointerup' && (end.x !== start.x || end.y !== start.y)) {
@@ -490,10 +497,36 @@
     if (touches.has(e.pointerId) || pointer?.id === e.pointerId) view.onpointercancel(e);
   });
 
+  // --- 畑 ---
+  let fields = [], gifts = [];
+  const growth = new Map();   // 畑id -> 育ち具合（0〜1）
+  function plough(a, b) {
+    if (a.x === b.x && a.y === b.y) {   // タップ：自分の畑なら消す
+      const f = fields.find(([, o, x, y, w, h]) => o === owner && a.x >= x && a.y >= y && a.x < x + w && a.y < y + h);
+      if (f && confirm('この畑を消しますか？')) send({ type: 'fieldDelete', id: f[0] });
+      return;
+    }
+    send({ type: 'field', x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(b.x - a.x) + 1, h: Math.abs(b.y - a.y) + 1 });
+  }
+  function drawFields(W, H, ox, oy) {
+    for (const [id, o, fx, fy, fw, fh] of fields) {
+      const x = ox + fx * cell, y = oy + fy * cell, w = fw * cell, h = fh * cell;
+      if (x > W || y > H || x + w < 0 || y + h < 0) continue;
+      const g = growth.get(id) || 0;
+      ctx.fillStyle = g >= 1 ? '#fde68a' : '#e7d3b8'; ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = o === owner ? '#8b5a2b' : '#ef4444'; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, h);
+      if (cell < 3) continue;
+      ctx.fillStyle = g >= 1 ? '#ca8a04' : '#4d7c0f';   // 作物は育つほど大きくなる
+      const size = cell * (0.4 + g * 1.2);
+      for (let cy = 2; cy < fh; cy += 3) for (let cx = 2; cx < fw; cx += 3)
+        ctx.fillRect(x + cx * cell - size / 2, y + cy * cell - size / 2, size, size);
+    }
+  }
+
   // --- 仕事の割り当て ---
   const JOB_IDS = ['none', 'farmer', 'soldier', 'builder', 'guard'];
   const JOB_MARK = ['', '農', '兵', '工', '衛'];
-  const JOB_TEXT = ['自由', '農民（村でエサを育てる）', '兵士（攻撃力アップ）', '大工（壁と巣を直す）', '衛兵（巣を守る）'];
+  const JOB_TEXT = ['自由', '農民（畑で育てて仲間に配る）', '兵士（攻撃力アップ）', '大工（壁と巣を直す）', '衛兵（巣を守る）'];
   let picked = 0;
   function closeJobs() { picked = 0; $('jobs').hidden = true; }
   function showJob(job) {
@@ -758,6 +791,7 @@
     select: '住民をタップで仕事を割り当て／なぞって画面移動',
     draw: '1本指で描く／2本指で移動・拡大／2本指タップで戻す',
     erase: '1本指で消す／2本指で移動・拡大',
+    field: 'ドラッグで畑を作る（30×30まで）／畑をタップで消す',
     rect: '斜めにドラッグして四角を描く（指を離すと確定）',
     circle: '斜めにドラッグして丸を描く（指を離すと確定）',
     avatar: '自分の姿にしたい絵を囲んでください',
@@ -922,6 +956,7 @@
     }
     walk(me.anim ||= {}, me.x, me.y, dt, me.img.height);
     dust.forEach(d => d.life -= dt);
+    gifts.forEach(g => g.life -= dt); gifts = gifts.filter(g => g.life > 0);
     dust = dust.filter(d => d.life > 0);
     for (const c of creatures.values()) {
       const k = Math.min(1, (now - c.t0) / (gapMs * 1.15));
@@ -973,6 +1008,7 @@
     drawGrid(W, H, ox, oy);
 
     if (inMap()) drawLands(ox, oy);
+    drawFields(W, H, ox, oy);
     const size = CHUNK * cell;
     if (inMap()) for (const [key, c] of chunks) {   // 引いたときは、描いた区画だけを回る
       const [cx, cy] = key.split(',').map(Number), x = ox + cx * size, y = oy + cy * size;
@@ -1045,6 +1081,12 @@
         ctx.font = 'bold 12px sans-serif'; ctx.textAlign = 'center'; ctx.fillStyle = '#1d2433';
         ctx.fillText(JOB_MARK[c.job], x, y - h / 2 - 10);
       }
+      if (c.carry) {   // 運んでいるエサ
+        ctx.fillStyle = '#eab308'; ctx.strokeStyle = '#1d2433'; ctx.lineWidth = 1;
+        ctx.fillRect(x + w / 2, y - cell, cell, cell); ctx.strokeRect(x + w / 2, y - cell, cell, cell);
+        ctx.fillStyle = '#1d2433'; ctx.font = 'bold 11px sans-serif'; ctx.textAlign = 'left';
+        ctx.fillText(c.carry, x + w / 2 + cell + 2, y);
+      }
       if (picked && creatures.get(picked) === c) {
         ctx.strokeStyle = '#2f5bea'; ctx.lineWidth = 2;
         ctx.strokeRect(x - w / 2 - 4, y - h / 2 - 4, w + 8, h + 8);
@@ -1064,6 +1106,7 @@
       }
     }
     drawPlayer(me, ox + me.x * cell, oy + me.y * cell, true);
+    for (const g of gifts) label('+エサ', ox + g.x * cell, oy + g.y * cell - 20 - (1 - g.life) * 20, '#a16207');
     drawTargets(ox, oy);
 
     if (shaping() && pointer) {   // 指を離す前の下書き
